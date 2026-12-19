@@ -607,7 +607,7 @@ class SubAudioEngine(private val context: Context) {
                         pendingSeekMs = -1L
                         extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                         codec.flush()
-                        audioTrack.flush()
+                        audioTrack?.flush()
                         analyzer.reset()
                         inputDone = false
                     }
@@ -616,7 +616,7 @@ class SubAudioEngine(private val context: Context) {
                     if (abs(curSpeed - lastAppliedSpeed) > 0.02f) {
                         lastAppliedSpeed = curSpeed
                         runCatching {
-                            audioTrack.playbackParams = audioTrack.playbackParams.setSpeed(curSpeed)
+                            audioTrack?.let { it.playbackParams = it.playbackParams.setSpeed(curSpeed) }
                         }
                     }
 
@@ -654,7 +654,7 @@ class SubAudioEngine(private val context: Context) {
                                 sampleRate = newSr
                                 channelCount = newCh
                                 haptics.detachAudioSession()
-                                runCatching { audioTrack.stop(); audioTrack.release() }
+                                runCatching { audioTrack?.stop(); audioTrack?.release() }
                                 audioTrack = createTrack(sampleRate, channelCount)
                                 audioTrack.play()
                                 haptics.attachAudioSession(audioTrack.audioSessionId)
@@ -715,7 +715,7 @@ class SubAudioEngine(private val context: Context) {
                                 resumePositionMs = posMs
                                 _state.value = _state.value.copy(positionMs = posMs)
 
-                                audioTrack.write(pcm, 0, pcm.size)
+                                audioTrack?.write(pcm, 0, pcm.size)
                             }
 
                             codec.releaseOutputBuffer(outIdx, false)
