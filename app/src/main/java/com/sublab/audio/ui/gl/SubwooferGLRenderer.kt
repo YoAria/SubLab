@@ -1,0 +1,833 @@
+package com.sublab.audio.ui.gl
+
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import com.sublab.audio.model.SubViewMode
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.IntBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+data class SubGLFrameParams(
+    val displacement: Float = 0f,
+    val shutterAmplitude: Float = 0f,
+    val wavePhase: Float = 0f,
+    val freqHz: Float = 17f,
+    val bassEnergy: Float = 0f,
+    val coilTempC: Float = 28f,
+    val xmaxMm: Float = 28.5f,
+    val magnetStacks: Int = 2,
+    val isNeodymium: Boolean = false,
+    val surroundThickness: Float = 1.15f,
+    val accentRgb: FloatArray = floatArrayOf(0.85f, 0.64f, 0.25f),
+    val spiderRgb: FloatArray = floatArrayOf(0.75f, 0.48f, 0.16f),
+    val bgRgb: FloatArray = floatArrayOf(0.08f, 0.09f, 0.11f),
+    val viewMode: SubViewMode = SubViewMode.REAL,
+    val shutterBlurEnabled: Boolean = true
+)
+
+class SubwooferGLRenderer : GLSurfaceView.Renderer {
+
+    @Volatile
+    var params: SubGLFrameParams = SubGLFrameParams()
+
+    @Volatile var userYawDeg: Float = 0f
+    @Volatile var userPitchOffsetDeg: Float = 0f
+
+    private var smoothYawDeg: Float = 0f
+    private var smoothPitchDeg: Float = 25f
+    private var smoothZoom: Float = 3.55f
+
+    private var programId: Int = 0
+
+    private var uMvpLoc = -1
+    private var uModelLoc = -1
+    private var uCameraPosLoc = -1
+    private var uExcursionLoc = -1
+    private var uWavePhaseLoc = -1
+    private var uRippleAmpLoc = -1
+    private var uRollingSkewLoc = -1
+    private var uAlphaScaleLoc = -1
+    private var uXrayModeLoc = -1
+    private var uCoilHeatLoc = -1
+    private var uAccentColorLoc = -1
+    private var uSpiderColorLoc = -1
+    private var uBassEnergyLoc = -1
+
+    private var staticVao = 0
+    private var staticIndexCount = 0
+
+    private var movingVao = 0
+    private var movingIndexCount = 0
+
+    private var builtModelKey: String = ""
+
+    private val projMatrix = FloatArray(16)
+    private val viewMatrix = FloatArray(16)
+    private val modelMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+
+        programId = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        uMvpLoc = GLES30.glGetUniformLocation(programId, "uMvp")
+        uModelLoc = GLES30.glGetUniformLocation(programId, "uModel")
+        uCameraPosLoc = GLES30.glGetUniformLocation(programId, "uCameraPos")
+        uExcursionLoc = GLES30.glGetUniformLocation(programId, "uExcursion")
+        uWavePhaseLoc = GLES30.glGetUniformLocation(programId, "uWavePhase")
+        uRippleAmpLoc = GLES30.glGetUniformLocation(programId, "uRippleAmp")
+        uRollingSkewLoc = GLES30.glGetUniformLocation(programId, "uRollingSkew")
+        uAlphaScaleLoc = GLES30.glGetUniformLocation(programId, "uAlphaScale")
+        uXrayModeLoc = GLES30.glGetUniformLocation(programId, "uXrayMode")
+        uCoilHeatLoc = GLES30.glGetUniformLocation(programId, "uCoilHeat")
+        uAccentColorLoc = GLES30.glGetUniformLocation(programId, "uAccentColor")
+        uSpiderColorLoc = GLES30.glGetUniformLocation(programId, "uSpiderColor")
+        uBassEnergyLoc = GLES30.glGetUniformLocation(programId, "uBassEnergy")
+
+        rebuildGeometryIfNeeded(params)
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        GLES30.glViewport(0, 0, width, height)
+        val aspect = width.toFloat() / height.coerceAtLeast(1).toFloat()
+        Matrix.perspectiveM(projMatrix, 0, 36f, aspect, 0.2f, 30f)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val p = params
+        rebuildGeometryIfNeeded(p)
+
+        GLES30.glClearColor(p.bgRgb[0], p.bgRgb[1], p.bgRgb[2], 1.0f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+
+        if (programId == 0) return
+
+        val targetPitch = when (p.viewMode) {
+            SubViewMode.REAL -> (26f + userPitchOffsetDeg).coerceIn(-12f, 84f)
+            SubViewMode.XRAY -> (14f + userPitchOffsetDeg).coerceIn(-12f, 84f)
+            SubViewMode.FRONT -> (82f + userPitchOffsetDeg).coerceIn(10f, 88f)
+        }
+        val targetZoom = when (p.viewMode) {
+            SubViewMode.REAL -> 3.62f
+            SubViewMode.XRAY -> 3.55f
+            SubViewMode.FRONT -> 3.25f
+        }
+        smoothPitchDeg += (targetPitch - smoothPitchDeg) * 0.14f
+        smoothYawDeg += (userYawDeg - smoothYawDeg) * 0.16f
+        smoothZoom += (targetZoom - smoothZoom) * 0.14f
+
+        val pitchRad = smoothPitchDeg * PI / 180.0
+        val yawRad = smoothYawDeg * PI / 180.0
+        val camY = (smoothZoom * sin(pitchRad)).toFloat() + 0.06f
+        val horizDist = (smoothZoom * cos(pitchRad)).toFloat()
+        val camX = (horizDist * sin(yawRad)).toFloat()
+        val camZ = (horizDist * cos(yawRad)).toFloat()
+
+        Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, 0f, -0.08f, 0f, 0f, 1f, 0f)
+        Matrix.setIdentityM(modelMatrix, 0)
+        val chassisRecoil = -p.displacement * p.bassEnergy * 0.012f
+        Matrix.translateM(modelMatrix, 0, 0f, chassisRecoil, 0f)
+
+        val vpMatrix = FloatArray(16)
+        Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+
+        GLES30.glUseProgram(programId)
+        GLES30.glUniformMatrix4fv(uMvpLoc, 1, false, mvpMatrix, 0)
+        GLES30.glUniformMatrix4fv(uModelLoc, 1, false, modelMatrix, 0)
+        GLES30.glUniform3f(uCameraPosLoc, camX, camY, camZ)
+        GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase)
+        GLES30.glUniform1f(uXrayModeLoc, if (p.viewMode == SubViewMode.XRAY) 1.0f else 0.0f)
+        val coilHeat = ((p.coilTempC - 28f) / 80f).coerceIn(0f, 1f)
+        GLES30.glUniform1f(uCoilHeatLoc, coilHeat)
+        GLES30.glUniform3f(uAccentColorLoc, p.accentRgb[0], p.accentRgb[1], p.accentRgb[2])
+        GLES30.glUniform3f(uSpiderColorLoc, p.spiderRgb[0], p.spiderRgb[1], p.spiderRgb[2])
+        GLES30.glUniform1f(uBassEnergyLoc, p.bassEnergy)
+
+        val maxStrokeWorld = (0.14f + (p.xmaxMm / 52f) * 0.14f).coerceIn(0.14f, 0.30f)
+        val currentExcursion = p.displacement * maxStrokeWorld
+        val shutterAmpWorld = p.shutterAmplitude * maxStrokeWorld
+
+        val rippleAmp = (p.bassEnergy * 0.032f * (0.6f + p.xmaxMm / 45f)).coerceIn(0f, 0.055f)
+        val rollingSkew = if (p.shutterBlurEnabled) {
+            (p.bassEnergy * (p.freqHz / 42f).coerceIn(0.25f, 1.5f) * 0.045f)
+        } else 0f
+
+        GLES30.glUniform1f(uRippleAmpLoc, rippleAmp)
+        GLES30.glUniform1f(uRollingSkewLoc, rollingSkew)
+
+        val isXray = p.viewMode == SubViewMode.XRAY
+        val doShutterBlur = p.shutterBlurEnabled && p.shutterAmplitude > 0.09f && !isXray
+
+        if (!isXray) {
+            drawStaticChassis(alpha = 1.0f, writeDepth = true)
+        } else {
+            drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
+        }
+
+        if (!isXray) {
+            if (doShutterBlur) {
+                val sampleCount = 7
+                GLES30.glDepthMask(true)
+                drawMovingConeAndCoil(excursion = currentExcursion, alpha = 0.42f, writeDepth = true)
+
+                GLES30.glDepthMask(false)
+                for (s in 0 until sampleCount) {
+                    val theta = (s.toFloat() / (sampleCount - 1)) * PI
+                    val extremumFrac = cos(theta).toFloat()
+                    val speedBlurMix = ((p.freqHz - 11f) / 28f).coerceIn(0.30f, 1.0f)
+                    val sampleExc = currentExcursion * (1f - speedBlurMix) +
+                        (extremumFrac * shutterAmpWorld) * speedBlurMix
+
+                    val peakWeight = 0.16f + 0.16f * abs(extremumFrac)
+                    GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase + s * 0.45f)
+                    drawMovingConeAndCoil(excursion = sampleExc, alpha = peakWeight, writeDepth = false)
+                }
+                GLES30.glDepthMask(true)
+            } else {
+                drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
+            }
+        } else {
+            drawStaticChassis(alpha = 0.28f, writeDepth = false)
+            GLES30.glDepthMask(true)
+        }
+    }
+
+    private fun drawStaticChassis(alpha: Float, writeDepth: Boolean) {
+        GLES30.glDepthMask(writeDepth)
+        GLES30.glUniform1f(uExcursionLoc, 0f)
+        GLES30.glUniform1f(uAlphaScaleLoc, alpha)
+        GLES30.glBindVertexArray(staticVao)
+        GLES30.glDrawElements(GLES30.GL_TRIANGLES, staticIndexCount, GLES30.GL_UNSIGNED_INT, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun drawMovingConeAndCoil(excursion: Float, alpha: Float, writeDepth: Boolean) {
+        GLES30.glDepthMask(writeDepth)
+        GLES30.glUniform1f(uExcursionLoc, excursion)
+        GLES30.glUniform1f(uAlphaScaleLoc, alpha)
+        GLES30.glBindVertexArray(movingVao)
+        GLES30.glDrawElements(GLES30.GL_TRIANGLES, movingIndexCount, GLES30.GL_UNSIGNED_INT, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun rebuildGeometryIfNeeded(p: SubGLFrameParams) {
+        val key = "${p.magnetStacks}_${p.isNeodymium}_${p.surroundThickness}"
+        if (key == builtModelKey && staticVao != 0 && movingVao != 0) return
+        builtModelKey = key
+
+        deleteVao(staticVao)
+        deleteVao(movingVao)
+
+        val staticBuilder = MeshBuilder()
+        val movingBuilder = MeshBuilder()
+
+        buildSubwoofer3DMesh(
+            staticMesh = staticBuilder,
+            movingMesh = movingBuilder,
+            magnetStacks = p.magnetStacks,
+            isNeodymium = p.isNeodymium,
+            surroundThickness = p.surroundThickness
+        )
+
+        val stPair = uploadMesh(staticBuilder)
+        staticVao = stPair.first
+        staticIndexCount = stPair.second
+
+        val mvPair = uploadMesh(movingBuilder)
+        movingVao = mvPair.first
+        movingIndexCount = mvPair.second
+    }
+
+    private fun deleteVao(vao: Int) {
+        if (vao != 0) {
+            val arr = intArrayOf(vao)
+            GLES30.glDeleteVertexArrays(1, arr, 0)
+        }
+    }
+
+    private fun uploadMesh(mb: MeshBuilder): Pair<Int, Int> {
+        val vaoArr = IntArray(1)
+        val vboArr = IntArray(1)
+        val eboArr = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaoArr, 0)
+        GLES30.glGenBuffers(1, vboArr, 0)
+        GLES30.glGenBuffers(1, eboArr, 0)
+
+        GLES30.glBindVertexArray(vaoArr[0])
+
+        val vData = mb.toFloatArray()
+        val vBuf: FloatBuffer = ByteBuffer.allocateDirect(vData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().put(vData)
+        vBuf.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboArr[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vData.size * 4, vBuf, GLES30.GL_STATIC_DRAW)
+
+        val iData = mb.toIntArray()
+        val iBuf: IntBuffer = ByteBuffer.allocateDirect(iData.size * 4)
+            .order(ByteOrder.nativeOrder()).asIntBuffer().put(iData)
+        iBuf.position(0)
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, eboArr[0])
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, iData.size * 4, iBuf, GLES30.GL_STATIC_DRAW)
+
+        val stride = 9 * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glEnableVertexAttribArray(2)
+        GLES30.glVertexAttribPointer(2, 3, GLES30.GL_FLOAT, false, stride, 6 * 4)
+
+        GLES30.glBindVertexArray(0)
+        return vaoArr[0] to iData.size
+    }
+
+    private class MeshBuilder {
+        private val verts = ArrayList<Float>(16384)
+        private val indices = ArrayList<Int>(24576)
+
+        fun addVertex(
+            x: Float, y: Float, z: Float,
+            nx: Float, ny: Float, nz: Float,
+            flexWeight: Float, matId: Float, radialT: Float
+        ): Int {
+            val len = sqrt(nx * nx + ny * ny + nz * nz).coerceAtLeast(1e-5f)
+            val idx = verts.size / 9
+            verts.add(x); verts.add(y); verts.add(z)
+            verts.add(nx / len); verts.add(ny / len); verts.add(nz / len)
+            verts.add(flexWeight); verts.add(matId); verts.add(radialT)
+            return idx
+        }
+
+        fun addTri(a: Int, b: Int, c: Int) {
+            indices.add(a); indices.add(b); indices.add(c)
+        }
+
+        fun addQuad(a: Int, b: Int, c: Int, d: Int) {
+            addTri(a, b, c)
+            addTri(a, c, d)
+        }
+
+        fun addLathe(
+            profile: List<LathePt>,
+            segments: Int,
+            matId: Float,
+            flipNormals: Boolean = false
+        ) {
+            val rows = profile.size
+            if (rows < 2) return
+            val ringStride = segments + 1
+            val startIdx = verts.size / 9
+
+            for (r in 0 until rows) {
+                val p = profile[r]
+                val prev = profile[(r - 1).coerceAtLeast(0)]
+                val next = profile[(r + 1).coerceAtMost(rows - 1)]
+                val dr = next.r - prev.r
+                val dy = next.y - prev.y
+                var nr = dy
+                var ny = -dr
+                if (flipNormals) {
+                    nr = -nr
+                    ny = -ny
+                }
+                for (s in 0..segments) {
+                    val ang = (s.toDouble() / segments) * 2.0 * PI
+                    val ca = cos(ang).toFloat()
+                    val sa = sin(ang).toFloat()
+                    addVertex(
+                        x = p.r * ca,
+                        y = p.y,
+                        z = p.r * sa,
+                        nx = nr * ca,
+                        ny = ny,
+                        nz = nr * sa,
+                        flexWeight = p.flex,
+                        matId = matId,
+                        radialT = p.t
+                    )
+                }
+            }
+
+            for (r in 0 until rows - 1) {
+                for (s in 0 until segments) {
+                    val a = startIdx + r * ringStride + s
+                    val b = a + 1
+                    val c = startIdx + (r + 1) * ringStride + s + 1
+                    val d = startIdx + (r + 1) * ringStride + s
+                    addQuad(a, b, c, d)
+                }
+            }
+        }
+
+        fun addBoxAt(
+            cx: Float, cy: Float, cz: Float,
+            hx: Float, hy: Float, hz: Float,
+            matId: Float
+        ) {
+            val faces = arrayOf(
+                floatArrayOf(0f, 0f, 1f, -hx, -hy, hz, hx, -hy, hz, hx, hy, hz, -hx, hy, hz),
+                floatArrayOf(0f, 0f, -1f, hx, -hy, -hz, -hx, -hy, -hz, -hx, hy, -hz, hx, hy, -hz),
+                floatArrayOf(1f, 0f, 0f, hx, -hy, hz, hx, -hy, -hz, hx, hy, -hz, hx, hy, hz),
+                floatArrayOf(-1f, 0f, 0f, -hx, -hy, -hz, -hx, -hy, hz, -hx, hy, hz, -hx, hy, -hz),
+                floatArrayOf(0f, 1f, 0f, -hx, hy, hz, hx, hy, hz, hx, hy, -hz, -hx, hy, -hz),
+                floatArrayOf(0f, -1f, 0f, -hx, -hy, -hz, hx, -hy, -hz, hx, -hy, hz, -hx, -hy, hz)
+            )
+            for (f in faces) {
+                val i0 = addVertex(cx + f[3], cy + f[4], cz + f[5], f[0], f[1], f[2], 0f, matId, 0f)
+                val i1 = addVertex(cx + f[6], cy + f[7], cz + f[8], f[0], f[1], f[2], 0f, matId, 0f)
+                val i2 = addVertex(cx + f[9], cy + f[10], cz + f[11], f[0], f[1], f[2], 0f, matId, 0f)
+                val i3 = addVertex(cx + f[12], cy + f[13], cz + f[14], f[0], f[1], f[2], 0f, matId, 0f)
+                addQuad(i0, i1, i2, i3)
+            }
+        }
+
+        fun toFloatArray(): FloatArray = FloatArray(verts.size) { verts[it] }
+        fun toIntArray(): IntArray = IntArray(indices.size) { indices[it] }
+    }
+
+    private data class LathePt(val r: Float, val y: Float, val flex: Float = 0f, val t: Float = 0f)
+
+    private fun buildSubwoofer3DMesh(
+        staticMesh: MeshBuilder,
+        movingMesh: MeshBuilder,
+        magnetStacks: Int,
+        isNeodymium: Boolean,
+        surroundThickness: Float
+    ) {
+        val segs = 72
+        val rimY = 0.42f
+        val magTopY = -0.34f
+        val magR = if (isNeodymium) 0.44f else (0.50f + magnetStacks * 0.045f)
+        val magH = if (isNeodymium) 0.44f else (0.36f + magnetStacks * 0.09f)
+        val magBotY = magTopY - magH
+
+        val magProfile = ArrayList<LathePt>()
+        magProfile.add(LathePt(0.11f, magBotY, 0f, 0f))
+        magProfile.add(LathePt(magR * 0.94f, magBotY, 0f, 0f))
+        magProfile.add(LathePt(magR, magBotY + 0.04f, 0f, 0f))
+        if (!isNeodymium && magnetStacks >= 2) {
+            for (s in 1 until magnetStacks) {
+                val gy = magBotY + (magH * s / magnetStacks)
+                magProfile.add(LathePt(magR, gy - 0.015f, 0f, 0.5f))
+                magProfile.add(LathePt(magR * 0.94f, gy, 0f, 0.5f))
+                magProfile.add(LathePt(magR, gy + 0.015f, 0f, 0.5f))
+            }
+        }
+        magProfile.add(LathePt(magR, magTopY - 0.04f, 0f, 1f))
+        magProfile.add(LathePt(magR * 0.95f, magTopY, 0f, 1f))
+        magProfile.add(LathePt(0.32f, magTopY, 0f, 1f))
+        staticMesh.addLathe(magProfile, segs, matId = 0f, flipNormals = true)
+
+        val topPlateProfile = listOf(
+            LathePt(0.30f, magTopY + 0.055f),
+            LathePt(magR * 1.01f, magTopY + 0.055f),
+            LathePt(magR * 1.02f, magTopY + 0.025f),
+            LathePt(magR * 1.01f, magTopY - 0.005f)
+        )
+        staticMesh.addLathe(topPlateProfile, segs, matId = 1f, flipNormals = false)
+
+        val poleProfile = listOf(
+            LathePt(0.10f, magBotY + 0.02f),
+            LathePt(0.20f, magBotY + 0.02f),
+            LathePt(0.20f, magTopY + 0.14f),
+            LathePt(0.11f, magTopY + 0.14f),
+            LathePt(0.10f, magBotY + 0.02f)
+        )
+        staticMesh.addLathe(poleProfile, 48, matId = 11f, flipNormals = true)
+
+        val collarProfile = listOf(
+            LathePt(0.46f, magTopY + 0.05f),
+            LathePt(magR * 1.04f, magTopY + 0.06f),
+            LathePt(magR * 1.06f, magTopY + 0.15f),
+            LathePt(0.56f, magTopY + 0.17f),
+            LathePt(0.52f, magTopY + 0.08f)
+        )
+        staticMesh.addLathe(collarProfile, segs, matId = 1f, flipNormals = true)
+
+        val flangeProfile = listOf(
+            LathePt(0.84f, rimY - 0.14f),
+            LathePt(0.95f, rimY - 0.12f),
+            LathePt(1.03f, rimY - 0.05f),
+            LathePt(1.04f, rimY + 0.02f),
+            LathePt(0.99f, rimY + 0.055f),
+            LathePt(0.90f, rimY + 0.055f),
+            LathePt(0.87f, rimY + 0.01f)
+        )
+        staticMesh.addLathe(flangeProfile, segs, matId = 2f, flipNormals = true)
+
+        val spokeCount = 6
+        for (k in 0 until spokeCount) {
+            val baseAng = ((k * 60.0) + 30.0) * PI / 180.0
+            val halfSpan = 0.19
+            val levels = 10
+            val ringPts = ArrayList<Int>()
+            for (lv in 0..levels) {
+                val t = lv.toFloat() / levels
+                val y = (magTopY + 0.12f) + t * ((rimY - 0.08f) - (magTopY + 0.12f))
+                val rOuter = (magR * 1.01f) + (0.98f - magR * 1.01f) * (t * t * 0.45f + t * 0.55f)
+                val rInner = rOuter - 0.10f
+                val span = halfSpan * (1.15f - t * 0.35f)
+
+                val aL = baseAng - span
+                val aR = baseAng + span
+                val cL = cos(aL).toFloat(); val sL = sin(aL).toFloat()
+                val cR = cos(aR).toFloat(); val sR = sin(aR).toFloat()
+
+                val p0 = staticMesh.addVertex(rOuter * cL, y, rOuter * sL, cL, -0.25f, sL, 0f, 1f, t)
+                val p1 = staticMesh.addVertex(rOuter * cR, y, rOuter * sR, cR, -0.25f, sR, 0f, 1f, t)
+                val p2 = staticMesh.addVertex(rInner * cR, y, rInner * sR, -cR, 0.25f, -sR, 0f, 1f, t)
+                val p3 = staticMesh.addVertex(rInner * cL, y, rInner * sL, -cL, 0.25f, -sL, 0f, 1f, t)
+                ringPts.add(p0); ringPts.add(p1); ringPts.add(p2); ringPts.add(p3)
+            }
+            for (lv in 0 until levels) {
+                val base0 = lv * 4
+                val base1 = (lv + 1) * 4
+                for (side in 0 until 4) {
+                    val nxt = (side + 1) % 4
+                    staticMesh.addQuad(
+                        ringPts[base0 + side],
+                        ringPts[base0 + nxt],
+                        ringPts[base1 + nxt],
+                        ringPts[base1 + side]
+                    )
+                }
+            }
+        }
+
+        for (b in 0 until 8) {
+            val ang = (b * 45.0 + 22.5) * PI / 180.0
+            val bx = (0.955f * cos(ang)).toFloat()
+            val bz = (0.955f * sin(ang)).toFloat()
+            staticMesh.addBoxAt(bx, rimY + 0.056f, bz, 0.025f, 0.012f, 0.025f, matId = 3f)
+        }
+
+        staticMesh.addBoxAt(-0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 3f)
+        staticMesh.addBoxAt(0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 4f)
+
+        val surrSteps = 18
+        val surrOuterR = 0.89f
+        val surrInnerR = (0.89f - 0.17f * surroundThickness.coerceIn(0.85f, 1.35f))
+        val archH = 0.105f * surroundThickness.coerceIn(0.85f, 1.35f)
+        val surrProfile = ArrayList<LathePt>()
+        for (i in 0..surrSteps) {
+            val t = i.toFloat() / surrSteps
+            val r = surrOuterR + (surrInnerR - surrOuterR) * t
+            val y = rimY + 0.02f + sin(t * PI).toFloat() * archH
+            val smoothFlex = t * t * (3f - 2f * t)
+            surrProfile.add(LathePt(r, y, flex = smoothFlex, t = t))
+        }
+        movingMesh.addLathe(surrProfile, segs, matId = 5f, flipNormals = false)
+
+        val coneSteps = 14
+        val coneBottomR = 0.255f
+        val coneBottomY = rimY - 0.26f
+        val coneProfile = ArrayList<LathePt>()
+        for (i in 0..coneSteps) {
+            val t = i.toFloat() / coneSteps
+            val r = surrInnerR + (coneBottomR - surrInnerR) * t
+            val curve = t * 0.72f + t * t * 0.28f
+            val y = (rimY + 0.02f) + (coneBottomY - (rimY + 0.02f)) * curve
+            coneProfile.add(LathePt(r, y, flex = 1.0f, t = t))
+        }
+        movingMesh.addLathe(coneProfile, segs, matId = 6f, flipNormals = false)
+
+        val capSteps = 12
+        val capEdgeR = 0.36f
+        val capBaseY = rimY - 0.17f
+        val capPeakY = rimY - 0.045f
+        val capProfile = ArrayList<LathePt>()
+        for (i in 0..capSteps) {
+            val t = i.toFloat() / capSteps
+            val ang = t * (PI * 0.5)
+            val r = (capEdgeR * cos(ang)).toFloat().coerceAtLeast(0.004f)
+            val y = capBaseY + (capPeakY - capBaseY) * sin(ang).toFloat()
+            capProfile.add(LathePt(r, y, flex = 1.0f, t = t))
+        }
+        movingMesh.addLathe(capProfile, segs, matId = 7f, flipNormals = false)
+
+        val emblemPts = listOf(
+            floatArrayOf(-0.18f, 0.06f, 0.0f, -0.05f),
+            floatArrayOf(0.0f, -0.05f, 0.18f, 0.06f),
+            floatArrayOf(-0.13f, -0.07f, 0.0f, 0.03f),
+            floatArrayOf(0.0f, 0.03f, 0.13f, -0.07f)
+        )
+        for (seg in emblemPts) {
+            val x0 = seg[0]; val z0 = seg[1]
+            val x1 = seg[2]; val z1 = seg[3]
+            val dx = x1 - x0; val dz = z1 - z0
+            val len = sqrt(dx * dx + dz * dz).coerceAtLeast(1e-4f)
+            val px = (-dz / len) * 0.018f
+            val pz = (dx / len) * 0.018f
+            fun domeY(x: Float, z: Float): Float {
+                val r = sqrt(x * x + z * z)
+                val frac = (1f - (r / capEdgeR).coerceIn(0f, 1f))
+                return capBaseY + (capPeakY - capBaseY) * sqrt(frac.coerceAtLeast(0.01f)) + 0.014f
+            }
+            val i0 = movingMesh.addVertex(x0 - px, domeY(x0 - px, z0 - pz), z0 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i1 = movingMesh.addVertex(x0 + px, domeY(x0 + px, z0 + pz), z0 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i2 = movingMesh.addVertex(x1 + px, domeY(x1 + px, z1 + pz), z1 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i3 = movingMesh.addVertex(x1 - px, domeY(x1 - px, z1 - pz), z1 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            movingMesh.addQuad(i0, i1, i2, i3)
+        }
+
+        val spiderY = magTopY + 0.24f
+        val spiderProfile = ArrayList<LathePt>()
+        val spiderSteps = 22
+        for (i in 0..spiderSteps) {
+            val t = i.toFloat() / spiderSteps
+            val r = 0.62f + (0.255f - 0.62f) * t
+            val pleat = sin(t * 7.0 * PI).toFloat() * 0.022f
+            val y = spiderY + pleat
+            spiderProfile.add(LathePt(r, y, flex = t, t = t))
+        }
+        movingMesh.addLathe(spiderProfile, 60, matId = 9f, flipNormals = false)
+
+        val coilTopY = coneBottomY + 0.02f
+        val coilBotY = magTopY - 0.16f
+        val coilR = 0.248f
+        val coilProfile = listOf(
+            LathePt(coilR, coilTopY, flex = 1.0f, t = 0.0f),
+            LathePt(coilR, coilTopY - 0.18f, flex = 1.0f, t = 0.35f),
+            LathePt(coilR + 0.012f, coilTopY - 0.19f, flex = 1.0f, t = 0.55f),
+            LathePt(coilR + 0.012f, coilBotY, flex = 1.0f, t = 1.0f),
+            LathePt(coilR - 0.008f, coilBotY, flex = 1.0f, t = 1.0f)
+        )
+        movingMesh.addLathe(coilProfile, 56, matId = 10f, flipNormals = false)
+    }
+
+    private fun createProgram(vsSource: String, fsSource: String): Int {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSource)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSource)
+        if (vs == 0 || fs == 0) return 0
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
+        GLES30.glLinkProgram(prog)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES30.glDeleteProgram(prog)
+            return 0
+        }
+        return prog
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val id = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(id, src)
+        GLES30.glCompileShader(id)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(id, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES30.glDeleteShader(id)
+            return 0
+        }
+        return id
+    }
+
+    companion object {
+        private const val VERTEX_SHADER = """#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec3 aMeta;
+
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform float uExcursion;
+uniform float uWavePhase;
+uniform float uRippleAmp;
+uniform float uRollingSkew;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec3 vMeta;
+out float vAngle;
+
+void main() {
+    vec3 pos = aPos;
+    vec3 norm = aNormal;
+    float flex = aMeta.x;
+    float matId = aMeta.y;
+    float radT = aMeta.z;
+    float ang = atan(pos.z, pos.x);
+    vAngle = ang;
+
+    float dispY = uExcursion * flex;
+
+    if (matId > 4.5 && matId < 5.5) {
+        float bell = sin(radT * 3.14159265);
+        float rollingWave = sin(uWavePhase + pos.z * 2.8) * uRollingSkew * bell;
+        float standWave = sin(ang * 4.0 + uWavePhase * 1.4) * uRippleAmp * bell;
+        dispY += rollingWave + standWave;
+        float radialPull = 1.0 - abs(uExcursion) * 0.08 * bell;
+        pos.x *= radialPull;
+        pos.z *= radialPull;
+        norm = normalize(norm + vec3(cos(ang) * standWave * 5.0, 0.0, sin(ang) * standWave * 5.0));
+    } else if (matId > 5.5 && matId < 8.5) {
+        float coneWave = sin(uWavePhase + pos.z * 2.4) * uRollingSkew * 0.65;
+        float breakup = sin(ang * 3.0 - uWavePhase * 1.8) * uRippleAmp * 0.22 * (1.0 - radT);
+        dispY += coneWave + breakup;
+    }
+
+    pos.y += dispY;
+
+    vec4 worldPos = uModel * vec4(pos, 1.0);
+    vWorldPos = worldPos.xyz;
+    vNormal = normalize(mat3(uModel) * norm);
+    vMeta = aMeta;
+
+    gl_Position = uMvp * vec4(pos, 1.0);
+}
+"""
+
+        private const val FRAGMENT_SHADER = """#version 300 es
+precision highp float;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec3 vMeta;
+in float vAngle;
+
+uniform vec3 uCameraPos;
+uniform float uAlphaScale;
+uniform float uXrayMode;
+uniform float uCoilHeat;
+uniform vec3 uAccentColor;
+uniform vec3 uSpiderColor;
+uniform float uBassEnergy;
+
+out vec4 fragColor;
+
+void main() {
+    vec3 N = normalize(vNormal);
+    if (!gl_FrontFacing) N = -N;
+    vec3 V = normalize(uCameraPos - vWorldPos);
+
+    vec3 L1 = normalize(vec3(1.8, 3.2, 2.4));
+    vec3 L2 = normalize(vec3(-2.4, 1.4, 1.6));
+    vec3 L3 = normalize(vec3(0.0, 2.8, -2.6));
+
+    float matId = vMeta.y;
+    float radT = vMeta.z;
+
+    vec3 baseCol = vec3(0.14);
+    float specPower = 32.0;
+    float specStrength = 0.35;
+    float fresnelBoost = 0.25;
+    float alpha = uAlphaScale;
+
+    if (matId < 0.5) {
+        baseCol = vec3(0.11, 0.12, 0.14);
+        specPower = 24.0;
+        specStrength = 0.28;
+    } else if (matId < 1.5) {
+        baseCol = vec3(0.22, 0.24, 0.28);
+        specPower = 64.0;
+        specStrength = 0.72;
+        fresnelBoost = 0.40;
+    } else if (matId < 2.5) {
+        baseCol = vec3(0.10, 0.11, 0.13);
+        specPower = 20.0;
+        specStrength = 0.25;
+    } else if (matId < 3.5) {
+        baseCol = vec3(0.76, 0.80, 0.86);
+        specPower = 96.0;
+        specStrength = 1.0;
+    } else if (matId < 4.5) {
+        baseCol = vec3(0.88, 0.16, 0.22);
+        specPower = 64.0;
+        specStrength = 0.75;
+    } else if (matId < 5.5) {
+        baseCol = vec3(0.13, 0.14, 0.16);
+        if (radT > 0.84 && radT < 0.94) {
+            float stitch = step(0.45, fract(vAngle * 14.0));
+            baseCol = mix(baseCol, uAccentColor * 0.85, stitch * 0.65);
+        }
+        specPower = 38.0;
+        specStrength = 0.45;
+        fresnelBoost = 0.35;
+    } else if (matId < 6.5) {
+        float weave = sin(vAngle * 36.0) * sin(radT * 28.0) * 0.02;
+        baseCol = vec3(0.14, 0.15, 0.175) + vec3(weave);
+        specPower = 28.0;
+        specStrength = 0.32;
+    } else if (matId < 7.5) {
+        baseCol = vec3(0.18, 0.195, 0.225);
+        specPower = 54.0;
+        specStrength = 0.58;
+        fresnelBoost = 0.32;
+    } else if (matId < 8.5) {
+        baseCol = vec3(0.68, 0.72, 0.78);
+        specPower = 80.0;
+        specStrength = 0.85;
+    } else if (matId < 9.5) {
+        float pleatShade = 0.72 + 0.28 * sin(radT * 22.0);
+        baseCol = uSpiderColor * pleatShade * 1.25;
+        specPower = 18.0;
+        specStrength = 0.30;
+    } else if (matId < 10.5) {
+        float wire = 0.82 + 0.18 * sin(vWorldPos.y * 220.0);
+        vec3 copper = vec3(0.86, 0.46, 0.16) * wire;
+        vec3 hotGlow = vec3(1.0, 0.28, 0.06);
+        baseCol = mix(copper, hotGlow, uCoilHeat * 0.75);
+        specPower = 72.0;
+        specStrength = 0.90;
+    } else {
+        baseCol = vec3(0.32, 0.36, 0.42);
+        specPower = 48.0;
+        specStrength = 0.60;
+    }
+
+    float ndl1 = max(dot(N, L1), 0.0);
+    float ndl2 = max(dot(N, L2), 0.0);
+    float ndl3 = max(dot(N, L3), 0.0);
+
+    vec3 H1 = normalize(L1 + V);
+    vec3 H2 = normalize(L2 + V);
+    float spec1 = pow(max(dot(N, H1), 0.0), specPower) * specStrength;
+    float spec2 = pow(max(dot(N, H2), 0.0), specPower * 0.7) * specStrength * 0.35;
+
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+
+    vec3 color = baseCol * (0.28 + ndl1 * 0.95 + ndl2 * 0.35 + ndl3 * 0.25)
+               + vec3(1.0, 0.98, 0.95) * spec1
+               + vec3(0.75, 0.85, 1.0) * spec2
+               + mix(vec3(0.45, 0.50, 0.60), uAccentColor, 0.35) * fresnel * fresnelBoost;
+
+    if (matId > 9.5 && matId < 10.5) {
+        color += vec3(0.95, 0.32, 0.05) * (0.18 + uCoilHeat * 0.55 + uBassEnergy * 0.20);
+    }
+
+    if (uXrayMode > 0.5) {
+        if (matId < 4.5 || matId > 10.5) {
+            vec3 xrayTint = mix(vec3(0.20, 0.75, 1.0), uAccentColor, 0.35);
+            color = xrayTint * (0.35 + fresnel * 1.45);
+            alpha = uAlphaScale * (0.22 + fresnel * 0.78);
+        } else if (matId > 8.5 && matId < 10.5) {
+            color *= 1.35;
+            alpha = 1.0;
+        } else {
+            color = mix(color, uAccentColor, fresnel * 0.55);
+            alpha = 0.62 + fresnel * 0.35;
+        }
+    }
+
+    fragColor = vec4(clamp(color, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
+}
+"""
+    }
+}
