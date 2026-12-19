@@ -126,12 +126,13 @@ private class SubBassAnalyzer(private val sampleRate: Int) {
     private val ring = FloatArray(ringSize)
     private var ringIdx = 0
     private var decimCounter = 0
-    private var agcPeak = 0.16f
+    private var agcPeak = 0.22f
+    private var lastValidHz = 32f
 
     init {
         hpDc.configureHighPass(sampleRate.toDouble(), 11.0)
-        lp1.configureLowPass(sampleRate.toDouble(), 118.0)
-        lp2.configureLowPass(sampleRate.toDouble(), 118.0)
+        lp1.configureLowPass(sampleRate.toDouble(), 108.0)
+        lp2.configureLowPass(sampleRate.toDouble(), 108.0)
     }
 
     fun reset() {
@@ -141,7 +142,8 @@ private class SubBassAnalyzer(private val sampleRate: Int) {
         ring.fill(0f)
         ringIdx = 0
         decimCounter = 0
-        agcPeak = 0.16f
+        agcPeak = 0.22f
+        lastValidHz = 32f
     }
 
     fun processSample(mono: Double): Double {
@@ -172,20 +174,26 @@ private class SubBassAnalyzer(private val sampleRate: Int) {
         }
         val rms = sqrt(sumSq / ringSize).toFloat()
 
+        // Smooth noise gate so vocal-only / quiet passages keep the cone calm & still!
+        val gate = ((rms - 0.012f) / 0.025f).coerceIn(0f, 1f)
+
         agcPeak = if (rms > agcPeak) {
-            agcPeak * 0.85f + rms * 0.15f
+            agcPeak * 0.84f + rms * 0.16f
         } else {
-            (agcPeak * 0.995f + rms * 0.005f).coerceAtLeast(0.06f)
+            (agcPeak * 0.996f + rms * 0.004f).coerceAtLeast(0.12f)
         }
 
-        val normalizedEnergy = ((rms / (agcPeak * 1.12f)) * 0.94f).coerceIn(0f, 1f)
-        val latestWave = (buf[ringSize - 1] / (agcPeak * 1.75f).coerceAtLeast(0.06f)).coerceIn(-1f, 1f)
+        // Preserve real dynamic contrast: blend AGC-normalized level with calibrated absolute RMS
+        val agcEnergy = (rms / (agcPeak * 1.08f)).coerceIn(0f, 1f)
+        val rawEnergy = (rms / 0.24f).coerceIn(0f, 1f)
+        val normalizedEnergy = ((agcEnergy * 0.62f + rawEnergy * 0.38f) * gate).coerceIn(0f, 1f)
+        val latestWave = ((buf[ringSize - 1] / (agcPeak * 1.65f).coerceAtLeast(0.10f)) * gate).coerceIn(-1f, 1f)
 
-        val minLag = (decimatedRate / 120.0).toInt().coerceAtLeast(24)
+        val minLag = (decimatedRate / 115.0).toInt().coerceAtLeast(24)
         val maxLag = (decimatedRate / 13.5).toInt().coerceAtMost(ringSize - 96)
 
-        var detectedHz = 32f
-        if (rms > 0.006f && maxLag > minLag + 4) {
+        var detectedHz = lastValidHz
+        if (rms > 0.014f && maxLag > minLag + 4) {
             val windowLen = ringSize - maxLag
             var zeroLagEnergy = 0.0
             for (i in 0 until windowLen) {
@@ -195,7 +203,7 @@ private class SubBassAnalyzer(private val sampleRate: Int) {
             if (zeroLagEnergy > 1e-6) {
                 val corr = DoubleArray(maxLag + 1)
                 var bestLag = -1
-                var bestNormCorr = 0.22
+                var bestNormCorr = 0.28
 
                 for (lag in minLag..maxLag) {
                     var sum = 0.0
@@ -222,7 +230,8 @@ private class SubBassAnalyzer(private val sampleRate: Int) {
                     val denom = 2.0 * (2.0 * y1 - y0 - y2)
                     val delta = if (abs(denom) > 1e-7) ((y2 - y0) / denom).coerceIn(-0.5, 0.5) else 0.0
                     val exactLag = bestLag + delta
-                    detectedHz = (decimatedRate / exactLag).toFloat().coerceIn(13f, 120f)
+                    detectedHz = (decimatedRate / exactLag).toFloat().coerceIn(13f, 115f)
+                    lastValidHz = detectedHz
                 }
             }
         }
@@ -589,9 +598,10 @@ class SubAudioEngine(private val context: Context) {
                         .build()
                 }
 
-                audioTrack = createTrack(sampleRate, channelCount)
-                audioTrack.play()
-                haptics.attachAudioSession(audioTrack.audioSessionId)
+                val initialTrack = createTrack(sampleRate, channelCount)
+                audioTrack = initialTrack
+                initialTrack.play()
+                haptics.attachAudioSession(initialTrack.audioSessionId)
 
                 var analyzer = SubBassAnalyzer(sampleRate)
                 var lastAppliedSpeed = 1.0f
@@ -599,7 +609,7 @@ class SubAudioEngine(private val context: Context) {
                 var inputDone = false
                 var outputDone = false
                 var samplesSinceAnalysis = 0
-                val analysisIntervalSamples = (sampleRate / 45).coerceAtLeast(512)
+                val analysisIntervalSamples = (sampleRate / 50).coerceAtLeast(512)
 
                 while (isActive && _state.value.isPlaying && !outputDone) {
                     val seekTarget = pendingSeekMs
@@ -655,9 +665,10 @@ class SubAudioEngine(private val context: Context) {
                                 channelCount = newCh
                                 haptics.detachAudioSession()
                                 runCatching { audioTrack?.stop(); audioTrack?.release() }
-                                audioTrack = createTrack(sampleRate, channelCount)
-                                audioTrack.play()
-                                haptics.attachAudioSession(audioTrack.audioSessionId)
+                                val rebuilt = createTrack(sampleRate, channelCount)
+                                audioTrack = rebuilt
+                                rebuilt.play()
+                                haptics.attachAudioSession(rebuilt.audioSessionId)
                                 analyzer = SubBassAnalyzer(sampleRate)
                                 lastAppliedSpeed = 1.0f
                             }
@@ -701,7 +712,7 @@ class SubAudioEngine(private val context: Context) {
                                     if (samplesSinceAnalysis >= analysisIntervalSamples) {
                                         samplesSinceAnalysis = 0
                                         val res = analyzer.analyze()
-                                        val boostVisual = (0.75f + st.bassBoostLevel * 0.55f)
+                                        val boostVisual = (0.78f + st.bassBoostLevel * 0.48f)
                                         targetBassEnergy = (res.energy * boostVisual).coerceIn(0f, 1f)
                                         if (res.energy > 0.08f) {
                                             targetDominantHz = res.freqHz
@@ -896,44 +907,62 @@ class SubAudioEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Authentic Thiele/Small 2nd-Order Subwoofer Excursion Physics Loop:
+     *  - Dropping 1 octave (e.g. 40Hz -> 20Hz) dramatically increases physical excursion!
+     *  - High bass (70..115Hz) becomes tight, fast micro-vibration instead of huge slow bouncing.
+     *  - Progressive spider stiffness (tanh) smoothly cushions maximum Xmax throw.
+     *  - Subtle anti-aliasing slip prevents frozen-frame artifact at exact 30Hz / 60Hz on 60/120Hz screens.
+     */
     private fun startPhysicsLoop() {
         physicsJob?.cancel()
         physicsJob = scope.launch {
             var lastTimeNs = System.nanoTime()
             while (isActive) {
                 val nowNs = System.nanoTime()
-                val dt = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceIn(0.004, 0.04)
+                val dt = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceIn(0.004, 0.035)
                 lastTimeNs = nowNs
 
                 val st = _state.value
                 val model = st.model
 
-                val attack = if (targetBassEnergy > smoothEnergy) 0.45f else 0.14f
+                val attack = if (targetBassEnergy > smoothEnergy) 0.52f else 0.16f
                 smoothEnergy += (targetBassEnergy - smoothEnergy) * attack
-                smoothHz += (targetDominantHz - smoothHz) * 0.22f
+                smoothHz += (targetDominantHz - smoothHz) * 0.24f
 
-                val freqExcursionGain = (model.fsHz.toFloat() / smoothHz.coerceAtLeast(14f))
-                    .coerceIn(0.42f, 1.38f)
+                // Real 2nd-order mechanical transfer curve:
+                // Full deep throw at/below Fs (14-30Hz), realistic steep 1/f^2 rolloff at 55-115Hz!
+                val cornerHz = (model.fsHz * 1.18f).coerceAtLeast(24f)
+                val ratio = (smoothHz / cornerHz).coerceAtLeast(0.45f)
+                val rawFreqGain = (1.35f / (0.35f + ratio * ratio)).coerceIn(0.11f, 1.25f)
 
                 val prevDisp = conePos
                 val shutterAmp: Float
 
                 if (st.isPlaying) {
-                    oscPhase += 2.0 * PI * smoothHz.coerceIn(10f, 110f) * dt
+                    // Prevent stroboscopic freeze when frequency hits exact 30Hz / 60Hz refresh harmonics
+                    var visualHz = smoothHz.coerceIn(10f, 115f)
+                    if (abs(visualHz - 60f) < 1.8f) visualHz += 2.3f
+                    else if (abs(visualHz - 30f) < 1.2f) visualHz += 1.7f
+
+                    oscPhase += 2.0 * PI * visualHz * dt
                     if (oscPhase > 2.0 * PI * 1000.0) oscPhase -= 2.0 * PI * 1000.0
 
-                    val peakDrive = (smoothEnergy * freqExcursionGain).coerceIn(0f, 1f)
+                    // Progressive non-linear spider compliance near Xmax (tanh soft saturation)
+                    val linearDrive = smoothEnergy * rawFreqGain
+                    val peakDrive = tanh(linearDrive.toDouble() * 1.28).toFloat().coerceIn(0f, 1f)
                     shutterAmp = peakDrive
 
                     val harmonicDrive = sin(oscPhase).toFloat() * peakDrive
                     val targetDisp = if (st.sourceMode == AudioSourceMode.MUSIC_FILE) {
-                        (harmonicDrive * 0.65f + rawInstantaneousWave * peakDrive * 0.65f).coerceIn(-1f, 1f)
+                        (harmonicDrive * 0.62f + rawInstantaneousWave * peakDrive * 0.58f).coerceIn(-1f, 1f)
                     } else {
                         harmonicDrive.coerceIn(-1f, 1f)
                     }
 
-                    val stiffness = 320f * model.dampingFactor
-                    val damping = 18f
+                    // Snappy, weighty suspension response (faster at higher Hz, heavier below Fs)
+                    val stiffness = (360f + smoothHz * 3.5f) * model.dampingFactor
+                    val damping = 22f
                     val accel = (targetDisp - conePos) * stiffness - coneVel * damping
                     coneVel += accel * dt.toFloat()
                     conePos = (conePos + coneVel * dt.toFloat()).coerceIn(-1f, 1f)
@@ -943,8 +972,8 @@ class SubAudioEngine(private val context: Context) {
                     }
                 } else {
                     shutterAmp = 0f
-                    coneVel *= 0.76f
-                    conePos *= 0.78f
+                    coneVel *= 0.74f
+                    conePos *= 0.76f
                     if (abs(conePos) < 0.002f) conePos = 0f
                 }
 
@@ -955,7 +984,7 @@ class SubAudioEngine(private val context: Context) {
                 coilTemp += (targetTemp - coilTemp) * (if (targetTemp > coilTemp) 0.016f else 0.008f)
 
                 val signedMm = conePos * model.xmaxMm
-                val absMm = maxOf(abs(signedMm), shutterAmp * model.xmaxMm * 0.85f)
+                val absMm = maxOf(abs(signedMm), shutterAmp * model.xmaxMm * 0.90f)
                 peakMmDecay = maxOf(absMm, peakMmDecay * 0.96f)
 
                 var posMs = st.positionMs
@@ -978,7 +1007,7 @@ class SubAudioEngine(private val context: Context) {
                     spectrumBins = latestSpectrum.toList()
                 )
 
-                delay(12L)
+                delay(10L) // ~100 Hz telemetry feed for crisp 120Hz display
             }
         }
     }

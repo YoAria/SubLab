@@ -43,8 +43,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
     @Volatile var userPitchOffsetDeg: Float = 0f
 
     private var smoothYawDeg: Float = 0f
-    private var smoothPitchDeg: Float = 25f
-    private var smoothZoom: Float = 3.55f
+    private var smoothPitchDeg: Float = 26f
+    private var smoothZoom: Float = 3.58f
 
     private var programId: Int = 0
 
@@ -53,8 +53,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
     private var uCameraPosLoc = -1
     private var uExcursionLoc = -1
     private var uWavePhaseLoc = -1
-    private var uRippleAmpLoc = -1
-    private var uRollingSkewLoc = -1
+    private var uRollingAmpLoc = -1
+    private var uRollingSpanLoc = -1
     private var uAlphaScaleLoc = -1
     private var uXrayModeLoc = -1
     private var uCoilHeatLoc = -1
@@ -77,6 +77,7 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
@@ -86,8 +87,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         uCameraPosLoc = GLES30.glGetUniformLocation(programId, "uCameraPos")
         uExcursionLoc = GLES30.glGetUniformLocation(programId, "uExcursion")
         uWavePhaseLoc = GLES30.glGetUniformLocation(programId, "uWavePhase")
-        uRippleAmpLoc = GLES30.glGetUniformLocation(programId, "uRippleAmp")
-        uRollingSkewLoc = GLES30.glGetUniformLocation(programId, "uRollingSkew")
+        uRollingAmpLoc = GLES30.glGetUniformLocation(programId, "uRollingAmp")
+        uRollingSpanLoc = GLES30.glGetUniformLocation(programId, "uRollingSpan")
         uAlphaScaleLoc = GLES30.glGetUniformLocation(programId, "uAlphaScale")
         uXrayModeLoc = GLES30.glGetUniformLocation(programId, "uXrayMode")
         uCoilHeatLoc = GLES30.glGetUniformLocation(programId, "uCoilHeat")
@@ -110,6 +111,7 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
         GLES30.glClearColor(p.bgRgb[0], p.bgRgb[1], p.bgRgb[2], 1.0f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+        GLES30.glDepthFunc(GLES30.GL_LEQUAL)
 
         if (programId == 0) return
 
@@ -119,9 +121,9 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             SubViewMode.FRONT -> (82f + userPitchOffsetDeg).coerceIn(10f, 88f)
         }
         val targetZoom = when (p.viewMode) {
-            SubViewMode.REAL -> 3.62f
-            SubViewMode.XRAY -> 3.55f
-            SubViewMode.FRONT -> 3.25f
+            SubViewMode.REAL -> 3.60f
+            SubViewMode.XRAY -> 3.54f
+            SubViewMode.FRONT -> 3.24f
         }
         smoothPitchDeg += (targetPitch - smoothPitchDeg) * 0.14f
         smoothYawDeg += (userYawDeg - smoothYawDeg) * 0.16f
@@ -136,7 +138,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
         Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, 0f, -0.08f, 0f, 0f, 1f, 0f)
         Matrix.setIdentityM(modelMatrix, 0)
-        val chassisRecoil = -p.displacement * p.bassEnergy * 0.012f
+        // Subtle heavy motor recoil on deep sub hits
+        val chassisRecoil = -p.displacement * p.bassEnergy * 0.010f
         Matrix.translateM(modelMatrix, 0, 0f, chassisRecoil, 0f)
 
         val vpMatrix = FloatArray(16)
@@ -155,50 +158,85 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform3f(uSpiderColorLoc, p.spiderRgb[0], p.spiderRgb[1], p.spiderRgb[2])
         GLES30.glUniform1f(uBassEnergyLoc, p.bassEnergy)
 
-        val maxStrokeWorld = (0.14f + (p.xmaxMm / 52f) * 0.14f).coerceIn(0.14f, 0.30f)
+        // True physical stroke scaled by model Xmax (mm)
+        val maxStrokeWorld = (0.15f + (p.xmaxMm / 52f) * 0.14f).coerceIn(0.15f, 0.30f)
         val currentExcursion = p.displacement * maxStrokeWorld
         val shutterAmpWorld = p.shutterAmplitude * maxStrokeWorld
 
-        val rippleAmp = (p.bassEnergy * 0.032f * (0.6f + p.xmaxMm / 45f)).coerceIn(0f, 0.055f)
-        val rollingSkew = if (p.shutterBlurEnabled) {
-            (p.bassEnergy * (p.freqHz / 42f).coerceIn(0.25f, 1.5f) * 0.045f)
+        // TRUE CMOS ROLLING SHUTTER PHYSICS (Real Camera Wave - NOT scalloped wavy edges!):
+        // A smartphone camera reads scanlines top-to-bottom over ~11ms.
+        // At 17 Hz -> ~1.15 rad across the cone (smooth heavy jelly-bend).
+        // At 35 Hz -> ~2.35 rad across the cone (classic smooth liquid camera wave).
+        // At 60 Hz -> fast subtle shimmer (small amplitude due to 1/f^2 physics).
+        val rollingSpanRad = if (p.shutterBlurEnabled) {
+            (2.0 * PI * p.freqHz.coerceIn(12f, 75f) * 0.0095).toFloat().coerceIn(0.55f, 3.2f)
+        } else 0f
+        // Rolling shutter amplitude is proportional to physical stroke (keeps rim 100% round!)
+        val rollingAmpWorld = if (p.shutterBlurEnabled) {
+            (shutterAmpWorld * 0.42f).coerceIn(0f, 0.11f)
         } else 0f
 
-        GLES30.glUniform1f(uRippleAmpLoc, rippleAmp)
-        GLES30.glUniform1f(uRollingSkewLoc, rollingSkew)
+        GLES30.glUniform1f(uRollingAmpLoc, rollingAmpWorld)
+        GLES30.glUniform1f(uRollingSpanLoc, rollingSpanRad)
 
         val isXray = p.viewMode == SubViewMode.XRAY
-        val doShutterBlur = p.shutterBlurEnabled && p.shutterAmplitude > 0.09f && !isXray
+        val doShutterBlur = p.shutterBlurEnabled && shutterAmpWorld > 0.022f && !isXray
 
         if (!isXray) {
+            // 1. Opaque Static Chassis (Basket, Magnet, Gasket, Bolts, Terminals)
             drawStaticChassis(alpha = 1.0f, writeDepth = true)
-        } else {
-            drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
-        }
 
-        if (!isXray) {
             if (doShutterBlur) {
-                val sampleCount = 7
-                GLES30.glDepthMask(true)
-                drawMovingConeAndCoil(excursion = currentExcursion, alpha = 0.42f, writeDepth = true)
+                // 2. SOLID OPAQUE ANCHOR + BACK-TO-FRONT EXPOSURE LAYERING!
+                // Frequency-adaptive shutter exposure span:
+                //  - Low Hz (14..22 Hz): tighter motion trail around real pumping cone so you track every slam!
+                //  - Mid/High Hz (26..65 Hz): wider exposure span capturing both upper & lower turnaround peaks!
+                val shutterSpanFrac = ((p.freqHz - 14f) / 26f).coerceIn(0.32f, 1.0f)
+                val halfSpan = shutterAmpWorld * shutterSpanFrac
+                val excMin = (currentExcursion * (1f - shutterSpanFrac * 0.72f) - halfSpan)
+                    .coerceIn(-shutterAmpWorld, shutterAmpWorld)
+                val excMax = (currentExcursion * (1f - shutterSpanFrac * 0.72f) + halfSpan)
+                    .coerceIn(-shutterAmpWorld, shutterAmpWorld)
 
+                // Always start from the FARTHEST slice from camera (bottom when looking down, top when under)
+                val lookingFromAbove = camY >= -0.05f
+                val startExc = if (lookingFromAbove) excMin else excMax
+                val endExc = if (lookingFromAbove) excMax else excMin
+
+                // PASS A: 100% SOLID OPAQUE BASE (alpha = 1.0f, depthMask = true)!
+                // Guarantees the subwoofer NEVER looks transparent, faded, or washed out!
+                GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase - 0.18f)
+                drawMovingConeAndCoil(excursion = startExc, alpha = 1.0f, writeDepth = true)
+
+                // PASS B: 6 smooth exposure slices sweeping strictly closer to camera!
+                // Blended over the 100% solid base -> rich saturated dark color + true double-peak shutter blur!
+                val slices = 6
                 GLES30.glDepthMask(false)
-                for (s in 0 until sampleCount) {
-                    val theta = (s.toFloat() / (sampleCount - 1)) * PI
-                    val extremumFrac = cos(theta).toFloat()
-                    val speedBlurMix = ((p.freqHz - 11f) / 28f).coerceIn(0.30f, 1.0f)
-                    val sampleExc = currentExcursion * (1f - speedBlurMix) +
-                        (extremumFrac * shutterAmpWorld) * speedBlurMix
-
-                    val peakWeight = 0.16f + 0.16f * abs(extremumFrac)
-                    GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase + s * 0.45f)
-                    drawMovingConeAndCoil(excursion = sampleExc, alpha = peakWeight, writeDepth = false)
+                for (i in 1..slices) {
+                    val t = i.toFloat() / slices // 0..1 from far peak to near peak
+                    // Cosine easing concentrates exposure at the turnaround extrema (just like real 1/60s shutter)
+                    val eased = (0.5 - 0.5 * cos(t * PI)).toFloat()
+                    val sliceExc = startExc + (endExc - startExc) * eased
+                    val isNearPeak = (i == slices)
+                    val sliceAlpha = if (isNearPeak) {
+                        // Crisp, solid turnaround peak (0.68 at low Hz -> 0.52 at high Hz)
+                        (0.70f - shutterSpanFrac * 0.18f).coerceIn(0.48f, 0.74f)
+                    } else {
+                        // Smooth mid-stroke exposure streak
+                        (0.24f + 0.10f * abs(eased * 2f - 1f))
+                    }
+                    // Subtle phase progression across the 1/60s exposure window
+                    GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase + (t - 0.5f) * 0.36f)
+                    drawMovingConeAndCoil(excursion = sliceExc, alpha = sliceAlpha, writeDepth = false)
                 }
                 GLES30.glDepthMask(true)
             } else {
+                // Standing still or shutter blur disabled: single crisp 100% opaque pass
                 drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
             }
         } else {
+            // RAYOS X Mode: crisp opaque internal Copper Voice Coil + Spider first, translucent chassis on top
+            drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
             drawStaticChassis(alpha = 0.28f, writeDepth = false)
             GLES30.glDepthMask(true)
         }
@@ -406,7 +444,7 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         isNeodymium: Boolean,
         surroundThickness: Float
     ) {
-        val segs = 72
+        val segs = 80
         val rimY = 0.42f
         val magTopY = -0.34f
         val magR = if (isNeodymium) 0.44f else (0.50f + magnetStacks * 0.045f)
@@ -516,10 +554,10 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         staticMesh.addBoxAt(-0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 3f)
         staticMesh.addBoxAt(0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 4f)
 
-        val surrSteps = 18
+        val surrSteps = 20
         val surrOuterR = 0.89f
         val surrInnerR = (0.89f - 0.17f * surroundThickness.coerceIn(0.85f, 1.35f))
-        val archH = 0.105f * surroundThickness.coerceIn(0.85f, 1.35f)
+        val archH = 0.108f * surroundThickness.coerceIn(0.85f, 1.35f)
         val surrProfile = ArrayList<LathePt>()
         for (i in 0..surrSteps) {
             val t = i.toFloat() / surrSteps
@@ -568,12 +606,12 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             val x1 = seg[2]; val z1 = seg[3]
             val dx = x1 - x0; val dz = z1 - z0
             val len = sqrt(dx * dx + dz * dz).coerceAtLeast(1e-4f)
-            val px = (-dz / len) * 0.018f
-            val pz = (dx / len) * 0.018f
+            val px = (-dz / len) * 0.019f
+            val pz = (dx / len) * 0.019f
             fun domeY(x: Float, z: Float): Float {
                 val r = sqrt(x * x + z * z)
                 val frac = (1f - (r / capEdgeR).coerceIn(0f, 1f))
-                return capBaseY + (capPeakY - capBaseY) * sqrt(frac.coerceAtLeast(0.01f)) + 0.014f
+                return capBaseY + (capPeakY - capBaseY) * sqrt(frac.coerceAtLeast(0.01f)) + 0.015f
             }
             val i0 = movingMesh.addVertex(x0 - px, domeY(x0 - px, z0 - pz), z0 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
             val i1 = movingMesh.addVertex(x0 + px, domeY(x0 + px, z0 + pz), z0 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
@@ -649,8 +687,8 @@ uniform mat4 uMvp;
 uniform mat4 uModel;
 uniform float uExcursion;
 uniform float uWavePhase;
-uniform float uRippleAmp;
-uniform float uRollingSkew;
+uniform float uRollingAmp;
+uniform float uRollingSpan;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -663,24 +701,32 @@ void main() {
     float flex = aMeta.x;
     float matId = aMeta.y;
     float radT = aMeta.z;
-    float ang = atan(pos.z, pos.x);
-    vAngle = ang;
+    vAngle = atan(pos.z, pos.x);
 
+    // 1. Pure rigid axial piston excursion (weighted smoothly across surround & spider)
+    //    Rim stays 100% smooth & perfectly circular - ZERO jagged/wavy edge distortion!
     float dispY = uExcursion * flex;
 
-    if (matId > 4.5 && matId < 5.5) {
-        float bell = sin(radT * 3.14159265);
-        float rollingWave = sin(uWavePhase + pos.z * 2.8) * uRollingSkew * bell;
-        float standWave = sin(ang * 4.0 + uWavePhase * 1.4) * uRippleAmp * bell;
-        dispY += rollingWave + standWave;
-        float radialPull = 1.0 - abs(uExcursion) * 0.08 * bell;
-        pos.x *= radialPull;
-        pos.z *= radialPull;
-        norm = normalize(norm + vec3(cos(ang) * standWave * 5.0, 0.0, sin(ang) * standWave * 5.0));
-    } else if (matId > 5.5 && matId < 8.5) {
-        float coneWave = sin(uWavePhase + pos.z * 2.4) * uRollingSkew * 0.65;
-        float breakup = sin(ang * 3.0 - uWavePhase * 1.8) * uRippleAmp * 0.22 * (1.0 - radT);
-        dispY += coneWave + breakup;
+    // 2. TRUE CMOS CAMERA ROLLING SHUTTER WAVE ("موج واقعی دوربین"):
+    //    Project rest position to screen vertical coordinate (ndcY).
+    //    Scanlines at different vertical heights on screen capture slightly different
+    //    instants of the pure vertical sine wave -> smooth liquid wave across cone & cap!
+    if (flex > 0.001 && uRollingAmp > 0.0005 && matId > 4.5 && matId < 8.5) {
+        vec4 restClip = uMvp * vec4(pos, 1.0);
+        float ndcY = restClip.y / max(restClip.w, 0.001);
+        // Smooth scanline phase offset across screen height
+        float scanOffset = (sin(uWavePhase + ndcY * uRollingSpan) - sin(uWavePhase)) * uRollingAmp;
+        // Fade gently near outer gasket (flex^1.25) so outer rim never warps!
+        float smoothFlex = flex * sqrt(flex);
+        dispY += scanOffset * smoothFlex;
+
+        // Subtle radial tension in rubber surround as it stretches up/down
+        if (matId < 5.5) {
+            float bell = sin(radT * 3.14159265);
+            float radialPull = 1.0 - abs(dispY) * 0.10 * bell;
+            pos.x *= radialPull;
+            pos.z *= radialPull;
+        }
     }
 
     pos.y += dispY;
@@ -717,9 +763,9 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     vec3 V = normalize(uCameraPos - vWorldPos);
 
-    vec3 L1 = normalize(vec3(1.8, 3.2, 2.4));
-    vec3 L2 = normalize(vec3(-2.4, 1.4, 1.6));
-    vec3 L3 = normalize(vec3(0.0, 2.8, -2.6));
+    vec3 L1 = normalize(vec3(1.8, 3.3, 2.5));
+    vec3 L2 = normalize(vec3(-2.4, 1.5, 1.6));
+    vec3 L3 = normalize(vec3(0.0, 2.8, -2.5));
 
     float matId = vMeta.y;
     float radT = vMeta.z;
@@ -744,44 +790,45 @@ void main() {
         specPower = 20.0;
         specStrength = 0.25;
     } else if (matId < 3.5) {
-        baseCol = vec3(0.76, 0.80, 0.86);
+        baseCol = vec3(0.78, 0.82, 0.88);
         specPower = 96.0;
         specStrength = 1.0;
     } else if (matId < 4.5) {
-        baseCol = vec3(0.88, 0.16, 0.22);
+        baseCol = vec3(0.90, 0.16, 0.22);
         specPower = 64.0;
         specStrength = 0.75;
     } else if (matId < 5.5) {
-        baseCol = vec3(0.13, 0.14, 0.16);
-        if (radT > 0.84 && radT < 0.94) {
+        // Rich deep satin rubber surround (stays bold & dark even under motion blur!)
+        baseCol = vec3(0.145, 0.155, 0.175);
+        if (radT > 0.85 && radT < 0.94) {
             float stitch = step(0.45, fract(vAngle * 14.0));
-            baseCol = mix(baseCol, uAccentColor * 0.85, stitch * 0.65);
+            baseCol = mix(baseCol, uAccentColor * 0.92, stitch * 0.72);
         }
-        specPower = 38.0;
-        specStrength = 0.45;
-        fresnelBoost = 0.35;
+        specPower = 42.0;
+        specStrength = 0.52;
+        fresnelBoost = 0.36;
     } else if (matId < 6.5) {
-        float weave = sin(vAngle * 36.0) * sin(radT * 28.0) * 0.02;
-        baseCol = vec3(0.14, 0.15, 0.175) + vec3(weave);
-        specPower = 28.0;
-        specStrength = 0.32;
+        float weave = sin(vAngle * 36.0) * sin(radT * 28.0) * 0.018;
+        baseCol = vec3(0.155, 0.165, 0.19) + vec3(weave);
+        specPower = 30.0;
+        specStrength = 0.36;
     } else if (matId < 7.5) {
-        baseCol = vec3(0.18, 0.195, 0.225);
-        specPower = 54.0;
-        specStrength = 0.58;
-        fresnelBoost = 0.32;
+        baseCol = vec3(0.20, 0.215, 0.25);
+        specPower = 58.0;
+        specStrength = 0.64;
+        fresnelBoost = 0.34;
     } else if (matId < 8.5) {
-        baseCol = vec3(0.68, 0.72, 0.78);
-        specPower = 80.0;
-        specStrength = 0.85;
+        baseCol = vec3(0.76, 0.80, 0.86);
+        specPower = 84.0;
+        specStrength = 0.90;
     } else if (matId < 9.5) {
-        float pleatShade = 0.72 + 0.28 * sin(radT * 22.0);
-        baseCol = uSpiderColor * pleatShade * 1.25;
+        float pleatShade = 0.74 + 0.26 * sin(radT * 22.0);
+        baseCol = uSpiderColor * pleatShade * 1.28;
         specPower = 18.0;
         specStrength = 0.30;
     } else if (matId < 10.5) {
         float wire = 0.82 + 0.18 * sin(vWorldPos.y * 220.0);
-        vec3 copper = vec3(0.86, 0.46, 0.16) * wire;
+        vec3 copper = vec3(0.88, 0.48, 0.16) * wire;
         vec3 hotGlow = vec3(1.0, 0.28, 0.06);
         baseCol = mix(copper, hotGlow, uCoilHeat * 0.75);
         specPower = 72.0;
@@ -803,7 +850,7 @@ void main() {
 
     float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
-    vec3 color = baseCol * (0.28 + ndl1 * 0.95 + ndl2 * 0.35 + ndl3 * 0.25)
+    vec3 color = baseCol * (0.30 + ndl1 * 0.96 + ndl2 * 0.36 + ndl3 * 0.26)
                + vec3(1.0, 0.98, 0.95) * spec1
                + vec3(0.75, 0.85, 1.0) * spec2
                + mix(vec3(0.45, 0.50, 0.60), uAccentColor, 0.35) * fresnel * fresnelBoost;
@@ -822,7 +869,7 @@ void main() {
             alpha = 1.0;
         } else {
             color = mix(color, uAccentColor, fresnel * 0.55);
-            alpha = 0.62 + fresnel * 0.35;
+            alpha = 0.68 + fresnel * 0.30;
         }
     }
 
