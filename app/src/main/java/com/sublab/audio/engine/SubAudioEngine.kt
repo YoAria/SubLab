@@ -28,6 +28,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -66,7 +67,7 @@ data class SubTelemetryState(
     val hapticSyncEnabled: Boolean = true,
     val hapticMode: HapticEngineMode = HapticEngineMode.HYBRID,
     val shutterBlurEnabled: Boolean = true,
-    val dspStatusText: String = "PCM 44.1kHz • 4th-Order Sub LPF"
+    val dspStatusText: String = "Dual-Band LR4 • Sub/Kick FFT"
 )
 
 private class BiquadFilter {
@@ -115,144 +116,253 @@ private class BiquadFilter {
     }
 }
 
-private class SubBassAnalyzer(private val sampleRate: Int) {
-    private val hpDc = BiquadFilter()
-    private val lp1 = BiquadFilter()
-    private val lp2 = BiquadFilter()
+/**
+ * Iterative Cooley-Tukey Radix-2 FFT (no external dependency, blazing fast on Android!)
+ */
+private class Radix2Fft(private val n: Int) {
+    private val window = FloatArray(n) { i ->
+        (0.5 - 0.5 * cos(2.0 * PI * i / (n - 1))).toFloat()
+    }
+    private val re = DoubleArray(n)
+    private val im = DoubleArray(n)
 
-    private val decimFactor = 8
-    private val decimatedRate = sampleRate.toDouble() / decimFactor
-    private val ringSize = 512
-    private val ring = FloatArray(ringSize)
+    fun computeMagnitude(inputRing: FloatArray, startIdx: Int): DoubleArray {
+        val half = n / 2
+        for (i in 0 until n) {
+            re[i] = (inputRing[(startIdx + i) % n] * window[i]).toDouble()
+            im[i] = 0.0
+        }
+
+        // Bit-reversal permutation
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+
+        var len = 2
+        while (len <= n) {
+            val ang = -2.0 * PI / len
+            val wLenRe = cos(ang)
+            val wLenIm = sin(ang)
+            var i = 0
+            while (i < n) {
+                var wRe = 1.0
+                var wIm = 0.0
+                val halfLen = len / 2
+                for (k in 0 until halfLen) {
+                    val uRe = re[i + k]
+                    val uIm = im[i + k]
+                    val vRe = re[i + k + halfLen] * wRe - im[i + k + halfLen] * wIm
+                    val vIm = re[i + k + halfLen] * wIm + im[i + k + halfLen] * wRe
+                    re[i + k] = uRe + vRe
+                    im[i + k] = uIm + vIm
+                    re[i + k + halfLen] = uRe - vRe
+                    im[i + k + halfLen] = uIm - vIm
+                    val nextRe = wRe * wLenRe - wIm * wLenIm
+                    val nextIm = wRe * wLenIm + wIm * wLenRe
+                    wRe = nextRe
+                    wIm = nextIm
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+
+        val mag = DoubleArray(half)
+        for (k in 0 until half) {
+            mag[k] = hypot(re[k], im[k])
+        }
+        return mag
+    }
+}
+
+/**
+ * Dual-Band Linkwitz-Riley 4th-Order Sub/Kick Separator + 2048-pt Decimated FFT (~1.34 Hz/bin!)
+ * Separates:
+ *  - Pure Sustained Sub-Bass (14..52 Hz) -> deep smooth cone excursion
+ *  - Kick Drum Transient Punch (52..115 Hz) -> dual-envelope onset spike detection!
+ */
+private class SubKickSeparator(private val sampleRate: Int) {
+    // Sub band: 11 Hz HP -> 52 Hz LR4 LP
+    private val dcHp = BiquadFilter()
+    private val subLp1 = BiquadFilter()
+    private val subLp2 = BiquadFilter()
+
+    // Kick band: 52 Hz LR4 HP -> 115 Hz LR4 LP
+    private val kickHp1 = BiquadFilter()
+    private val kickHp2 = BiquadFilter()
+    private val kickLp1 = BiquadFilter()
+    private val kickLp2 = BiquadFilter()
+
+    // Decimate by 16 -> ~2756 Hz effective rate; 2048 samples = 1.346 Hz/bin resolution!
+    private val decimFactor = 16
+    private val decimRate = sampleRate.toDouble() / decimFactor
+    private val fftSize = 2048
+    private val fft = Radix2Fft(fftSize)
+    private val bassRing = FloatArray(fftSize)
     private var ringIdx = 0
-    private var decimCounter = 0
-    private var agcPeak = 0.22f
+    private var decimCount = 0
+
+    // Dual envelopes for kick transient detection (fast attack vs slow baseline)
+    private var subRmsFast = 0.0
+    private var kickRmsFast = 0.0
+    private var kickRmsSlow = 0.0
+    private var agcSubPeak = 0.16f
+    private var agcKickPeak = 0.14f
     private var lastValidHz = 32f
 
+    // Latest decimated instantaneous sub waveform for real-time audio-locked cone motion
+    @Volatile var latestSubSample = 0f
+    @Volatile var latestKickImpulse = 0f
+
     init {
-        hpDc.configureHighPass(sampleRate.toDouble(), 11.0)
-        lp1.configureLowPass(sampleRate.toDouble(), 108.0)
-        lp2.configureLowPass(sampleRate.toDouble(), 108.0)
+        val sr = sampleRate.toDouble()
+        dcHp.configureHighPass(sr, 11.0)
+        subLp1.configureLowPass(sr, 52.0)
+        subLp2.configureLowPass(sr, 52.0)
+
+        kickHp1.configureHighPass(sr, 52.0)
+        kickHp2.configureHighPass(sr, 52.0)
+        kickLp1.configureLowPass(sr, 115.0)
+        kickLp2.configureLowPass(sr, 115.0)
     }
 
     fun reset() {
-        hpDc.reset()
-        lp1.reset()
-        lp2.reset()
-        ring.fill(0f)
-        ringIdx = 0
-        decimCounter = 0
-        agcPeak = 0.22f
+        dcHp.reset(); subLp1.reset(); subLp2.reset()
+        kickHp1.reset(); kickHp2.reset(); kickLp1.reset(); kickLp2.reset()
+        bassRing.fill(0f)
+        ringIdx = 0; decimCount = 0
+        subRmsFast = 0.0; kickRmsFast = 0.0; kickRmsSlow = 0.0
+        agcSubPeak = 0.16f; agcKickPeak = 0.14f
         lastValidHz = 32f
+        latestSubSample = 0f; latestKickImpulse = 0f
     }
 
+    /**
+     * Process 1 mono audio sample (-1..+1). Returns combined pure low-end sample for DSP Bass Boost.
+     */
     fun processSample(mono: Double): Double {
-        val sub = lp2.process(lp1.process(hpDc.process(mono)))
-        decimCounter++
-        if (decimCounter >= decimFactor) {
-            decimCounter = 0
-            ring[ringIdx] = sub.toFloat()
-            ringIdx = (ringIdx + 1) % ringSize
+        val clean = dcHp.process(mono)
+        val sub = subLp2.process(subLp1.process(clean))
+        val kick = kickLp2.process(kickLp1.process(kickHp2.process(kickHp1.process(clean))))
+
+        val subSq = sub * sub
+        val kickSq = kick * kick
+
+        // Fast & slow squared-RMS trackers
+        subRmsFast += (subSq - subRmsFast) * 0.0028
+        val kickAlphaFast = if (kickSq > kickRmsFast) 0.018 else 0.0018
+        kickRmsFast += (kickSq - kickRmsFast) * kickAlphaFast
+        kickRmsSlow += (kickSq - kickRmsSlow) * 0.00045
+
+        decimCount++
+        if (decimCount >= decimFactor) {
+            decimCount = 0
+            // Mix sub + kick into FFT analysis buffer
+            bassRing[ringIdx] = (sub + kick * 0.72).toFloat()
+            ringIdx = (ringIdx + 1) % fftSize
+            latestSubSample = (sub / (agcSubPeak * 1.45).coerceAtLeast(0.08)).toFloat().coerceIn(-1f, 1f)
+            val kickFast = sqrt(kickRmsFast)
+            val kickSlow = sqrt(kickRmsSlow)
+            // Pure onset punch: spikes sharply when a kick drum hits over background bass!
+            val onset = ((kickFast - kickSlow * 1.05) / (agcKickPeak.toDouble() * 0.95).coerceAtLeast(0.06))
+                .toFloat().coerceIn(0f, 1f)
+            latestKickImpulse = onset
         }
-        return sub
+
+        return sub * 1.10 + kick * 0.45
     }
 
-    data class AnalysisResult(
-        val energy: Float,
+    data class Result(
+        val subEnergy: Float,
+        val kickEnergy: Float,
+        val combinedEnergy: Float,
         val freqHz: Float,
-        val waveSample: Float,
+        val subWave: Float,
         val bins: FloatArray
     )
 
-    fun analyze(): AnalysisResult {
-        val buf = FloatArray(ringSize)
-        var sumSq = 0.0
-        for (i in 0 until ringSize) {
-            val v = ring[(ringIdx + i) % ringSize]
-            buf[i] = v
-            sumSq += (v * v).toDouble()
+    fun analyze(): Result {
+        val subRms = sqrt(subRmsFast).toFloat()
+        val kickRms = sqrt(kickRmsFast).toFloat()
+
+        // Noise gates keep vocals/silence completely still!
+        val subGate = ((subRms - 0.009f) / 0.020f).coerceIn(0f, 1f)
+        val kickGate = ((kickRms - 0.011f) / 0.022f).coerceIn(0f, 1f)
+
+        agcSubPeak = if (subRms > agcSubPeak) agcSubPeak * 0.85f + subRms * 0.15f
+        else (agcSubPeak * 0.996f + subRms * 0.004f).coerceAtLeast(0.09f)
+
+        agcKickPeak = if (kickRms > agcKickPeak) agcKickPeak * 0.84f + kickRms * 0.16f
+        else (agcKickPeak * 0.996f + kickRms * 0.004f).coerceAtLeast(0.09f)
+
+        val subNorm = (((subRms / (agcSubPeak * 1.05f)) * 0.68f + (subRms / 0.22f) * 0.32f) * subGate)
+            .coerceIn(0f, 1f)
+        val kickNorm = (((kickRms / (agcKickPeak * 1.08f)) * 0.60f + (kickRms / 0.24f) * 0.40f) * kickGate)
+            .coerceIn(0f, 1f)
+
+        // FFT peak tracking strictly inside 14..112 Hz with parabolic sub-Hz interpolation!
+        val mag = fft.computeMagnitude(bassRing, ringIdx)
+        val binHz = decimRate / fftSize
+        val minBin = (14.0 / binHz).toInt().coerceAtLeast(2)
+        val maxBin = (112.0 / binHz).toInt().coerceAtMost(mag.size - 3)
+
+        var bestBin = minBin
+        var bestWeightedMag = 0.0
+        val bins = FloatArray(24)
+
+        for (k in minBin..maxBin) {
+            val freq = k * binHz
+            // Gently weight sub-bass (15..60Hz) slightly above upper kicks so real sub tracks read accurately!
+            val subPreference = if (freq < 56.0) 1.38 else 0.95
+            val w = mag[k] * subPreference
+            if (w > bestWeightedMag) {
+                bestWeightedMag = w
+                bestBin = k
+            }
         }
-        val rms = sqrt(sumSq / ringSize).toFloat()
 
-        // Smooth noise gate so vocal-only / quiet passages keep the cone calm & still!
-        val gate = ((rms - 0.012f) / 0.025f).coerceIn(0f, 1f)
-
-        agcPeak = if (rms > agcPeak) {
-            agcPeak * 0.84f + rms * 0.16f
-        } else {
-            (agcPeak * 0.996f + rms * 0.004f).coerceAtLeast(0.12f)
+        // Fill 24 spectrum bins covering 14..120 Hz
+        var maxSpec = 1e-5
+        for (i in 0 until 24) {
+            val fLo = 14.0 + i * 4.4
+            val b = (fLo / binHz).toInt().coerceIn(1, mag.size - 2)
+            val v = maxOf(mag[b], mag[b + 1])
+            bins[i] = v.toFloat()
+            if (v > maxSpec) maxSpec = v
         }
-
-        // Preserve real dynamic contrast: blend AGC-normalized level with calibrated absolute RMS
-        val agcEnergy = (rms / (agcPeak * 1.08f)).coerceIn(0f, 1f)
-        val rawEnergy = (rms / 0.24f).coerceIn(0f, 1f)
-        val normalizedEnergy = ((agcEnergy * 0.62f + rawEnergy * 0.38f) * gate).coerceIn(0f, 1f)
-        val latestWave = ((buf[ringSize - 1] / (agcPeak * 1.65f).coerceAtLeast(0.10f)) * gate).coerceIn(-1f, 1f)
-
-        val minLag = (decimatedRate / 115.0).toInt().coerceAtLeast(24)
-        val maxLag = (decimatedRate / 13.5).toInt().coerceAtMost(ringSize - 96)
+        val combined = (subNorm * 0.80f + maxOf(kickNorm * 0.55f, latestKickImpulse * 0.65f))
+            .coerceIn(0f, 1f)
+        for (i in 0 until 24) {
+            bins[i] = ((bins[i] / maxSpec.toFloat()) * combined).coerceIn(0f, 1f)
+        }
 
         var detectedHz = lastValidHz
-        if (rms > 0.014f && maxLag > minLag + 4) {
-            val windowLen = ringSize - maxLag
-            var zeroLagEnergy = 0.0
-            for (i in 0 until windowLen) {
-                val a = buf[i].toDouble()
-                zeroLagEnergy += a * a
-            }
-            if (zeroLagEnergy > 1e-6) {
-                val corr = DoubleArray(maxLag + 1)
-                var bestLag = -1
-                var bestNormCorr = 0.28
-
-                for (lag in minLag..maxLag) {
-                    var sum = 0.0
-                    var e2 = 0.0
-                    for (i in 0 until windowLen) {
-                        val a = buf[i].toDouble()
-                        val b = buf[i + lag].toDouble()
-                        sum += a * b
-                        e2 += b * b
-                    }
-                    val denom = sqrt(zeroLagEnergy * e2) + 1e-9
-                    val nc = sum / denom
-                    corr[lag] = nc
-                    if (nc > bestNormCorr) {
-                        bestNormCorr = nc
-                        bestLag = lag
-                    }
-                }
-
-                if (bestLag in (minLag + 1) until maxLag) {
-                    val y0 = corr[bestLag - 1]
-                    val y1 = corr[bestLag]
-                    val y2 = corr[bestLag + 1]
-                    val denom = 2.0 * (2.0 * y1 - y0 - y2)
-                    val delta = if (abs(denom) > 1e-7) ((y2 - y0) / denom).coerceIn(-0.5, 0.5) else 0.0
-                    val exactLag = bestLag + delta
-                    detectedHz = (decimatedRate / exactLag).toFloat().coerceIn(13f, 115f)
-                    lastValidHz = detectedHz
-                }
-            }
+        if (combined > 0.08f && bestBin in (minBin + 1) until maxBin) {
+            val m0 = mag[bestBin - 1]
+            val m1 = mag[bestBin]
+            val m2 = mag[bestBin + 1]
+            val denom = (m0 - 2.0 * m1 + m2)
+            val delta = if (abs(denom) > 1e-6) (0.5 * (m0 - m2) / denom).coerceIn(-0.5, 0.5) else 0.0
+            detectedHz = ((bestBin + delta) * binHz).toFloat().coerceIn(14f, 112f)
+            lastValidHz = detectedHz
         }
 
-        val bins = FloatArray(24)
-        val peakBin = ((detectedHz - 14f) / 4.8f).toInt().coerceIn(0, 23)
-        for (b in 0 until 24) {
-            val d = abs(b - peakBin)
-            bins[b] = when {
-                d == 0 -> normalizedEnergy
-                d == 1 -> normalizedEnergy * 0.72f
-                d == 2 -> normalizedEnergy * 0.38f
-                b == (peakBin * 2).coerceAtMost(23) -> normalizedEnergy * 0.30f
-                else -> (normalizedEnergy * 0.08f)
-            }
-        }
-
-        return AnalysisResult(
-            energy = normalizedEnergy,
+        return Result(
+            subEnergy = subNorm,
+            kickEnergy = maxOf(kickNorm, latestKickImpulse),
+            combinedEnergy = combined,
             freqHz = detectedHz,
-            waveSample = latestWave,
+            subWave = latestSubSample,
             bins = bins
         )
     }
@@ -299,15 +409,22 @@ class SubAudioEngine(private val context: Context) {
     @Volatile private var pendingSeekMs: Long = -1L
     @Volatile private var resumePositionMs: Long = 0L
 
-    @Volatile private var targetBassEnergy: Float = 0f
+    // Real-time dual-band lock-free telemetry
+    @Volatile private var targetSubEnergy: Float = 0f
+    @Volatile private var targetKickEnergy: Float = 0f
+    @Volatile private var targetKickImpulse: Float = 0f
+    @Volatile private var targetCombinedEnergy: Float = 0f
     @Volatile private var targetDominantHz: Float = 26f
-    @Volatile private var rawInstantaneousWave: Float = 0f
+    @Volatile private var rawSubWave: Float = 0f
     @Volatile private var latestSpectrum: FloatArray = FloatArray(24)
 
+    // Thiele/Small 2nd-order ODE cone mechanics
     private var conePos: Float = 0f
     private var coneVel: Float = 0f
     private var oscPhase: Double = 0.0
     private var smoothEnergy: Float = 0f
+    private var smoothSubEnergy: Float = 0f
+    private var smoothKickImpulse: Float = 0f
     private var smoothHz: Float = 26f
     private var coilTemp: Float = 28f
     private var peakMmDecay: Float = 0f
@@ -459,7 +576,7 @@ class SubAudioEngine(private val context: Context) {
             durationMs = dur,
             positionMs = 0L,
             isPlaying = false,
-            dspStatusText = "Real-Time PCM Decoder + 1Hz Bass Tracker"
+            dspStatusText = "LR4 Crossover • Sub/Kick FFT 2048"
         )
         togglePlayPause()
     }
@@ -496,8 +613,11 @@ class SubAudioEngine(private val context: Context) {
         playbackJob?.cancel()
         playbackJob = null
         haptics.detachAudioSession()
-        targetBassEnergy = 0f
-        rawInstantaneousWave = 0f
+        targetSubEnergy = 0f
+        targetKickEnergy = 0f
+        targetKickImpulse = 0f
+        targetCombinedEnergy = 0f
+        rawSubWave = 0f
         _state.value = _state.value.copy(isPlaying = false)
     }
 
@@ -565,7 +685,7 @@ class SubAudioEngine(private val context: Context) {
 
                 _state.value = _state.value.copy(
                     durationMs = (durUs / 1000L).coerceAtLeast(1000L),
-                    dspStatusText = "PCM ${sampleRate / 1000}kHz • ${channelCount}ch • 1Hz Bass DSP"
+                    dspStatusText = "PCM ${sampleRate / 1000}kHz • LR4 Sub/Kick FFT"
                 )
 
                 if (startFromMs > 0L) {
@@ -603,13 +723,13 @@ class SubAudioEngine(private val context: Context) {
                 initialTrack.play()
                 haptics.attachAudioSession(initialTrack.audioSessionId)
 
-                var analyzer = SubBassAnalyzer(sampleRate)
+                var separator = SubKickSeparator(sampleRate)
                 var lastAppliedSpeed = 1.0f
                 val bufferInfo = MediaCodec.BufferInfo()
                 var inputDone = false
                 var outputDone = false
                 var samplesSinceAnalysis = 0
-                val analysisIntervalSamples = (sampleRate / 50).coerceAtLeast(512)
+                val analysisIntervalSamples = (sampleRate / 55).coerceAtLeast(512)
 
                 while (isActive && _state.value.isPlaying && !outputDone) {
                     val seekTarget = pendingSeekMs
@@ -618,7 +738,7 @@ class SubAudioEngine(private val context: Context) {
                         extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                         codec.flush()
                         audioTrack?.flush()
-                        analyzer.reset()
+                        separator.reset()
                         inputDone = false
                     }
 
@@ -669,7 +789,7 @@ class SubAudioEngine(private val context: Context) {
                                 audioTrack = rebuilt
                                 rebuilt.play()
                                 haptics.attachAudioSession(rebuilt.audioSessionId)
-                                analyzer = SubBassAnalyzer(sampleRate)
+                                separator = SubKickSeparator(sampleRate)
                                 lastAppliedSpeed = 1.0f
                             }
                         }
@@ -696,8 +816,8 @@ class SubAudioEngine(private val context: Context) {
                                         pcm[idx].toDouble() / 32768.0
                                     }
 
-                                    val sub = analyzer.processSample(mono)
-                                    val addedSub = sub * boostGain
+                                    val boostedLow = separator.processSample(mono)
+                                    val addedSub = boostedLow * boostGain
                                     if (ch == 2) {
                                         val l = tanh((pcm[idx] / 32768.0 + addedSub) * vol * 1.15)
                                         val r = tanh((pcm[idx + 1] / 32768.0 + addedSub) * vol * 1.15)
@@ -711,13 +831,16 @@ class SubAudioEngine(private val context: Context) {
                                     samplesSinceAnalysis++
                                     if (samplesSinceAnalysis >= analysisIntervalSamples) {
                                         samplesSinceAnalysis = 0
-                                        val res = analyzer.analyze()
-                                        val boostVisual = (0.78f + st.bassBoostLevel * 0.48f)
-                                        targetBassEnergy = (res.energy * boostVisual).coerceIn(0f, 1f)
-                                        if (res.energy > 0.08f) {
+                                        val res = separator.analyze()
+                                        val boostVisual = (0.80f + st.bassBoostLevel * 0.45f)
+                                        targetSubEnergy = (res.subEnergy * boostVisual).coerceIn(0f, 1f)
+                                        targetKickEnergy = (res.kickEnergy * boostVisual).coerceIn(0f, 1f)
+                                        targetKickImpulse = maxOf(targetKickImpulse * 0.65f, separator.latestKickImpulse)
+                                        targetCombinedEnergy = (res.combinedEnergy * boostVisual).coerceIn(0f, 1f)
+                                        if (res.combinedEnergy > 0.08f) {
                                             targetDominantHz = res.freqHz
                                         }
-                                        rawInstantaneousWave = res.waveSample
+                                        rawSubWave = res.subWave
                                         latestSpectrum = res.bins
                                     }
                                 }
@@ -747,8 +870,11 @@ class SubAudioEngine(private val context: Context) {
                     dspStatusText = "خطا در دیکد فایل: ${e.message?.take(36) ?: "نامشخص"}"
                 )
             } finally {
-                targetBassEnergy = 0f
-                rawInstantaneousWave = 0f
+                targetSubEnergy = 0f
+                targetKickEnergy = 0f
+                targetKickImpulse = 0f
+                targetCombinedEnergy = 0f
+                rawSubWave = 0f
                 haptics.detachAudioSession()
                 runCatching { codec?.stop(); codec?.release() }
                 runCatching { audioTrack?.stop(); audioTrack?.release() }
@@ -803,6 +929,7 @@ class SubAudioEngine(private val context: Context) {
 
                     var activeFreq = st.manualFreqHz.toDouble()
                     var activeEnv = 1.0
+                    var kickTransient = 0.0
                     var lastSample = 0.0
 
                     when (mode) {
@@ -853,6 +980,7 @@ class SubAudioEngine(private val context: Context) {
                                     noteLocal < 0.82 -> 0.96 - (noteLocal - 0.03) * 0.22
                                     else -> ((1.0 - noteLocal) / 0.18).coerceAtLeast(0.0)
                                 }
+                                kickTransient = exp(-noteLocal * 28.0) * vol
                                 val kickFreq = activeFreq + 65.0 * exp(-noteLocal * 32.0)
 
                                 phaseSub += 2.0 * PI * kickFreq * dt
@@ -877,11 +1005,14 @@ class SubAudioEngine(private val context: Context) {
                     }
 
                     targetDominantHz = activeFreq.toFloat()
-                    targetBassEnergy = activeEnv.toFloat()
-                    rawInstantaneousWave = lastSample.toFloat()
+                    targetSubEnergy = activeEnv.toFloat()
+                    targetKickEnergy = kickTransient.toFloat().coerceIn(0f, 1f)
+                    targetKickImpulse = kickTransient.toFloat().coerceIn(0f, 1f)
+                    targetCombinedEnergy = activeEnv.toFloat()
+                    rawSubWave = lastSample.toFloat()
 
                     val bins = FloatArray(24)
-                    val peakBin = ((activeFreq - 14.0) / 4.8).toInt().coerceIn(0, 23)
+                    val peakBin = ((activeFreq - 14.0) / 4.4).toInt().coerceIn(0, 23)
                     for (b in 0 until 24) {
                         val d = abs(b - peakBin)
                         bins[b] = when {
@@ -908,11 +1039,10 @@ class SubAudioEngine(private val context: Context) {
     }
 
     /**
-     * Authentic Thiele/Small 2nd-Order Subwoofer Excursion Physics Loop:
-     *  - Dropping 1 octave (e.g. 40Hz -> 20Hz) dramatically increases physical excursion!
-     *  - High bass (70..115Hz) becomes tight, fast micro-vibration instead of huge slow bouncing.
-     *  - Progressive spider stiffness (tanh) smoothly cushions maximum Xmax throw.
-     *  - Subtle anti-aliasing slip prevents frozen-frame artifact at exact 30Hz / 60Hz on 60/120Hz screens.
+     * ~125 Hz Dual-Band Thiele/Small ODE Physics Loop:
+     *  - Deep Sub (14..42 Hz) follows the ACTUAL filtered audio waveform smoothly!
+     *  - Kick Drum transient onset adds a crisp outward impulse punch separated from sustained bass!
+     *  - High mid-bass (60..112 Hz) produces tight high-speed micro-excursion (real 1/f^2 dropoff).
      */
     private fun startPhysicsLoop() {
         physicsJob?.cancel()
@@ -920,55 +1050,62 @@ class SubAudioEngine(private val context: Context) {
             var lastTimeNs = System.nanoTime()
             while (isActive) {
                 val nowNs = System.nanoTime()
-                val dt = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceIn(0.004, 0.035)
+                val dt = ((nowNs - lastTimeNs) / 1_000_000_000.0).coerceIn(0.004, 0.03)
                 lastTimeNs = nowNs
 
                 val st = _state.value
                 val model = st.model
 
-                val attack = if (targetBassEnergy > smoothEnergy) 0.52f else 0.16f
-                smoothEnergy += (targetBassEnergy - smoothEnergy) * attack
+                val attack = if (targetCombinedEnergy > smoothEnergy) 0.54f else 0.16f
+                smoothEnergy += (targetCombinedEnergy - smoothEnergy) * attack
+                smoothSubEnergy += (targetSubEnergy - smoothSubEnergy) * (if (targetSubEnergy > smoothSubEnergy) 0.45f else 0.15f)
+                smoothKickImpulse += (targetKickImpulse - smoothKickImpulse) * (if (targetKickImpulse > smoothKickImpulse) 0.72f else 0.22f)
+                targetKickImpulse *= 0.86f
                 smoothHz += (targetDominantHz - smoothHz) * 0.24f
 
-                // Real 2nd-order mechanical transfer curve:
-                // Full deep throw at/below Fs (14-30Hz), realistic steep 1/f^2 rolloff at 55-115Hz!
-                val cornerHz = (model.fsHz * 1.18f).coerceAtLeast(24f)
+                // Real 2nd-order mechanical transfer curve (X ~ 1/f^2 above Fs)
+                val cornerHz = (model.fsHz * 1.15f).coerceAtLeast(24f)
                 val ratio = (smoothHz / cornerHz).coerceAtLeast(0.45f)
-                val rawFreqGain = (1.35f / (0.35f + ratio * ratio)).coerceIn(0.11f, 1.25f)
+                val rawFreqGain = (1.35f / (0.35f + ratio * ratio)).coerceIn(0.12f, 1.25f)
 
                 val prevDisp = conePos
                 val shutterAmp: Float
 
                 if (st.isPlaying) {
-                    // Prevent stroboscopic freeze when frequency hits exact 30Hz / 60Hz refresh harmonics
-                    var visualHz = smoothHz.coerceIn(10f, 115f)
+                    var visualHz = smoothHz.coerceIn(10f, 112f)
                     if (abs(visualHz - 60f) < 1.8f) visualHz += 2.3f
                     else if (abs(visualHz - 30f) < 1.2f) visualHz += 1.7f
 
                     oscPhase += 2.0 * PI * visualHz * dt
                     if (oscPhase > 2.0 * PI * 1000.0) oscPhase -= 2.0 * PI * 1000.0
 
-                    // Progressive non-linear spider compliance near Xmax (tanh soft saturation)
-                    val linearDrive = smoothEnergy * rawFreqGain
-                    val peakDrive = tanh(linearDrive.toDouble() * 1.28).toFloat().coerceIn(0f, 1f)
+                    val subLinear = smoothSubEnergy * rawFreqGain
+                    val kickPunch = smoothKickImpulse * 0.42f
+                    val peakDrive = tanh((subLinear + kickPunch * 0.65f).toDouble() * 1.25).toFloat().coerceIn(0f, 1f)
                     shutterAmp = peakDrive
 
-                    val harmonicDrive = sin(oscPhase).toFloat() * peakDrive
                     val targetDisp = if (st.sourceMode == AudioSourceMode.MUSIC_FILE) {
-                        (harmonicDrive * 0.62f + rawInstantaneousWave * peakDrive * 0.58f).coerceIn(-1f, 1f)
+                        // Track real filtered sub-bass waveform directly below ~42Hz; blend smoothly above!
+                        val realWaveBlend = ((48f - smoothHz) / 22f).coerceIn(0.25f, 0.90f)
+                        val waveDrive = rawSubWave * smoothSubEnergy * rawFreqGain * 1.15f
+                        val envOscDrive = sin(oscPhase).toFloat() * peakDrive
+                        val combinedWave = waveDrive * realWaveBlend + envOscDrive * (1f - realWaveBlend)
+                        (combinedWave + smoothKickImpulse * 0.36f).coerceIn(-1f, 1f)
                     } else {
-                        harmonicDrive.coerceIn(-1f, 1f)
+                        (sin(oscPhase).toFloat() * peakDrive + smoothKickImpulse * 0.28f).coerceIn(-1f, 1f)
                     }
 
-                    // Snappy, weighty suspension response (faster at higher Hz, heavier below Fs)
-                    val stiffness = (360f + smoothHz * 3.5f) * model.dampingFactor
-                    val damping = 22f
+                    // Thiele/Small damped spring ODE (stiffer at higher Hz, heavier below Fs)
+                    val stiffness = (380f + smoothHz * 4.0f) * model.dampingFactor
+                    val damping = 24f
                     val accel = (targetDisp - conePos) * stiffness - coneVel * damping
                     coneVel += accel * dt.toFloat()
                     conePos = (conePos + coneVel * dt.toFloat()).coerceIn(-1f, 1f)
 
                     if (st.hapticSyncEnabled) {
-                        haptics.updateContinuousSubBass(smoothEnergy, smoothHz, rawInstantaneousWave)
+                        // Blend sub-bass rumble + crisp kick impulse into haptic wave!
+                        val hapticEnergy = maxOf(smoothEnergy, smoothKickImpulse * 0.95f)
+                        haptics.updateContinuousSubBass(hapticEnergy, smoothHz, rawSubWave)
                     }
                 } else {
                     shutterAmp = 0f
@@ -1007,7 +1144,7 @@ class SubAudioEngine(private val context: Context) {
                     spectrumBins = latestSpectrum.toList()
                 )
 
-                delay(10L) // ~100 Hz telemetry feed for crisp 120Hz display
+                delay(8L) // ~125 Hz physics rate
             }
         }
     }

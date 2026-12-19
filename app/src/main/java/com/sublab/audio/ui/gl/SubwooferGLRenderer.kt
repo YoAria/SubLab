@@ -43,8 +43,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
     @Volatile var userPitchOffsetDeg: Float = 0f
 
     private var smoothYawDeg: Float = 0f
-    private var smoothPitchDeg: Float = 26f
-    private var smoothZoom: Float = 3.58f
+    private var smoothPitchDeg: Float = 24f
+    private var smoothZoom: Float = 3.60f
 
     private var programId: Int = 0
 
@@ -62,11 +62,15 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
     private var uSpiderColorLoc = -1
     private var uBassEnergyLoc = -1
 
+    // 3 strictly separated VAOs so internal voice coil & spider NEVER bleed over the dust cap!
     private var staticVao = 0
     private var staticIndexCount = 0
 
-    private var movingVao = 0
-    private var movingIndexCount = 0
+    private var coneVao = 0
+    private var coneIndexCount = 0
+
+    private var internalsVao = 0
+    private var internalsIndexCount = 0
 
     private var builtModelKey: String = ""
 
@@ -102,7 +106,7 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
         GLES30.glViewport(0, 0, width, height)
         val aspect = width.toFloat() / height.coerceAtLeast(1).toFloat()
-        Matrix.perspectiveM(projMatrix, 0, 36f, aspect, 0.2f, 30f)
+        Matrix.perspectiveM(projMatrix, 0, 35f, aspect, 0.2f, 30f)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -115,14 +119,15 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
         if (programId == 0) return
 
+        // Camera framing: hero 3/4 view matching TikTok SVi-1230-HR angle cleanly
         val targetPitch = when (p.viewMode) {
-            SubViewMode.REAL -> (26f + userPitchOffsetDeg).coerceIn(-12f, 84f)
-            SubViewMode.XRAY -> (14f + userPitchOffsetDeg).coerceIn(-12f, 84f)
+            SubViewMode.REAL -> (23f + userPitchOffsetDeg).coerceIn(-14f, 84f)
+            SubViewMode.XRAY -> (14f + userPitchOffsetDeg).coerceIn(-14f, 84f)
             SubViewMode.FRONT -> (82f + userPitchOffsetDeg).coerceIn(10f, 88f)
         }
         val targetZoom = when (p.viewMode) {
-            SubViewMode.REAL -> 3.60f
-            SubViewMode.XRAY -> 3.54f
+            SubViewMode.REAL -> 3.62f
+            SubViewMode.XRAY -> 3.56f
             SubViewMode.FRONT -> 3.24f
         }
         smoothPitchDeg += (targetPitch - smoothPitchDeg) * 0.14f
@@ -131,15 +136,15 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
         val pitchRad = smoothPitchDeg * PI / 180.0
         val yawRad = smoothYawDeg * PI / 180.0
-        val camY = (smoothZoom * sin(pitchRad)).toFloat() + 0.06f
+        val camY = (smoothZoom * sin(pitchRad)).toFloat() + 0.05f
         val horizDist = (smoothZoom * cos(pitchRad)).toFloat()
         val camX = (horizDist * sin(yawRad)).toFloat()
         val camZ = (horizDist * cos(yawRad)).toFloat()
 
-        Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, 0f, -0.08f, 0f, 0f, 1f, 0f)
+        Matrix.setLookAtM(viewMatrix, 0, camX, camY, camZ, 0f, -0.09f, 0f, 0f, 1f, 0f)
         Matrix.setIdentityM(modelMatrix, 0)
-        // Subtle heavy motor recoil on deep sub hits
-        val chassisRecoil = -p.displacement * p.bassEnergy * 0.010f
+        // Subtle heavy motor recoil on big sub-bass excursions
+        val chassisRecoil = -p.displacement * p.bassEnergy * 0.009f
         Matrix.translateM(modelMatrix, 0, 0f, chassisRecoil, 0f)
 
         val vpMatrix = FloatArray(16)
@@ -159,121 +164,114 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         GLES30.glUniform1f(uBassEnergyLoc, p.bassEnergy)
 
         // True physical stroke scaled by model Xmax (mm)
-        val maxStrokeWorld = (0.15f + (p.xmaxMm / 52f) * 0.14f).coerceIn(0.15f, 0.30f)
+        val maxStrokeWorld = (0.14f + (p.xmaxMm / 52f) * 0.13f).coerceIn(0.14f, 0.27f)
         val currentExcursion = p.displacement * maxStrokeWorld
         val shutterAmpWorld = p.shutterAmplitude * maxStrokeWorld
 
-        // TRUE CMOS ROLLING SHUTTER PHYSICS (Real Camera Wave - NOT scalloped wavy edges!):
-        // A smartphone camera reads scanlines top-to-bottom over ~11ms.
-        // At 17 Hz -> ~1.15 rad across the cone (smooth heavy jelly-bend).
-        // At 35 Hz -> ~2.35 rad across the cone (classic smooth liquid camera wave).
-        // At 60 Hz -> fast subtle shimmer (small amplitude due to 1/f^2 physics).
+        // CMOS Camera Rolling-Shutter Phase Lag across vertical scanlines (rim stays 100% circular!)
         val rollingSpanRad = if (p.shutterBlurEnabled) {
-            (2.0 * PI * p.freqHz.coerceIn(12f, 75f) * 0.0095).toFloat().coerceIn(0.55f, 3.2f)
+            (2.0 * PI * p.freqHz.coerceIn(12f, 75f) * 0.0085).toFloat().coerceIn(0.45f, 2.8f)
         } else 0f
-        // Rolling shutter amplitude is proportional to physical stroke (keeps rim 100% round!)
         val rollingAmpWorld = if (p.shutterBlurEnabled) {
-            (shutterAmpWorld * 0.42f).coerceIn(0f, 0.11f)
+            (shutterAmpWorld * 0.30f).coerceIn(0f, 0.075f)
         } else 0f
 
         GLES30.glUniform1f(uRollingAmpLoc, rollingAmpWorld)
         GLES30.glUniform1f(uRollingSpanLoc, rollingSpanRad)
 
         val isXray = p.viewMode == SubViewMode.XRAY
-        val doShutterBlur = p.shutterBlurEnabled && shutterAmpWorld > 0.022f && !isXray
+        val doShutterBlur = p.shutterBlurEnabled && shutterAmpWorld > 0.025f && !isXray
 
         if (!isXray) {
-            // 1. Opaque Static Chassis (Basket, Magnet, Gasket, Bolts, Terminals)
-            drawStaticChassis(alpha = 1.0f, writeDepth = true)
+            val lookingFromAbove = camY >= -0.05f
 
+            // Compute opaque anchor + exposure blur span
+            val shutterSpanFrac = ((p.freqHz - 18f) / 28f).coerceIn(0.24f, 0.90f)
+            val halfSpan = shutterAmpWorld * shutterSpanFrac
+            val centerExc = currentExcursion * (1f - shutterSpanFrac * 0.65f)
+            val excMin = (centerExc - halfSpan).coerceIn(-shutterAmpWorld, shutterAmpWorld)
+            val excMax = (centerExc + halfSpan).coerceIn(-shutterAmpWorld, shutterAmpWorld)
+            val startExc = if (lookingFromAbove) excMin else excMax
+            val endExc = if (lookingFromAbove) excMax else excMin
+
+            // PASS 1: Solid opaque chassis (magnet, basket, spokes, gasket, pole piece, terminals)
+            drawVao(staticVao, staticIndexCount, excursion = 0f, alpha = 1.0f, writeDepth = true)
+
+            // PASS 2: Solid opaque internals (spider + copper voice coil)
+            // Anchor strictly inside the cone cavity so coil can NEVER poke through the dust cap!
+            val internalExc = if (doShutterBlur) {
+                if (lookingFromAbove) minOf(currentExcursion, startExc) else maxOf(currentExcursion, startExc)
+            } else {
+                currentExcursion
+            }
+            GLES30.glUniform1f(uRollingAmpLoc, 0f)
+            drawVao(internalsVao, internalsIndexCount, excursion = internalExc, alpha = 1.0f, writeDepth = true)
+            GLES30.glUniform1f(uRollingAmpLoc, rollingAmpWorld)
+
+            // PASS 3: Exterior moving assembly ONLY (surround + cone + dust cap + emblem)!
+            // Because voice coil & spider live in `internalsVao`, they NEVER render over the cone face!
             if (doShutterBlur) {
-                // 2. SOLID OPAQUE ANCHOR + BACK-TO-FRONT EXPOSURE LAYERING!
-                // Frequency-adaptive shutter exposure span:
-                //  - Low Hz (14..22 Hz): tighter motion trail around real pumping cone so you track every slam!
-                //  - Mid/High Hz (26..65 Hz): wider exposure span capturing both upper & lower turnaround peaks!
-                val shutterSpanFrac = ((p.freqHz - 14f) / 26f).coerceIn(0.32f, 1.0f)
-                val halfSpan = shutterAmpWorld * shutterSpanFrac
-                val excMin = (currentExcursion * (1f - shutterSpanFrac * 0.72f) - halfSpan)
-                    .coerceIn(-shutterAmpWorld, shutterAmpWorld)
-                val excMax = (currentExcursion * (1f - shutterSpanFrac * 0.72f) + halfSpan)
-                    .coerceIn(-shutterAmpWorld, shutterAmpWorld)
+                // Solid 100% opaque base cone -> deep rich dark rubber/paper, NEVER washed out!
+                GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase - 0.14f)
+                drawVao(coneVao, coneIndexCount, excursion = startExc, alpha = 1.0f, writeDepth = true)
 
-                // Always start from the FARTHEST slice from camera (bottom when looking down, top when under)
-                val lookingFromAbove = camY >= -0.05f
-                val startExc = if (lookingFromAbove) excMin else excMax
-                val endExc = if (lookingFromAbove) excMax else excMin
-
-                // PASS A: 100% SOLID OPAQUE BASE (alpha = 1.0f, depthMask = true)!
-                // Guarantees the subwoofer NEVER looks transparent, faded, or washed out!
-                GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase - 0.18f)
-                drawMovingConeAndCoil(excursion = startExc, alpha = 1.0f, writeDepth = true)
-
-                // PASS B: 6 smooth exposure slices sweeping strictly closer to camera!
-                // Blended over the 100% solid base -> rich saturated dark color + true double-peak shutter blur!
-                val slices = 6
+                // Smooth back-to-front camera shutter exposure slices ONLY for coneVao!
+                val slices = 5
                 GLES30.glDepthMask(false)
                 for (i in 1..slices) {
-                    val t = i.toFloat() / slices // 0..1 from far peak to near peak
-                    // Cosine easing concentrates exposure at the turnaround extrema (just like real 1/60s shutter)
+                    val t = i.toFloat() / slices
                     val eased = (0.5 - 0.5 * cos(t * PI)).toFloat()
                     val sliceExc = startExc + (endExc - startExc) * eased
                     val isNearPeak = (i == slices)
                     val sliceAlpha = if (isNearPeak) {
-                        // Crisp, solid turnaround peak (0.68 at low Hz -> 0.52 at high Hz)
-                        (0.70f - shutterSpanFrac * 0.18f).coerceIn(0.48f, 0.74f)
+                        (0.76f - shutterSpanFrac * 0.22f).coerceIn(0.50f, 0.76f)
                     } else {
-                        // Smooth mid-stroke exposure streak
-                        (0.24f + 0.10f * abs(eased * 2f - 1f))
+                        (0.18f + 0.08f * abs(eased * 2f - 1f))
                     }
-                    // Subtle phase progression across the 1/60s exposure window
-                    GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase + (t - 0.5f) * 0.36f)
-                    drawMovingConeAndCoil(excursion = sliceExc, alpha = sliceAlpha, writeDepth = false)
+                    GLES30.glUniform1f(uWavePhaseLoc, p.wavePhase + (t - 0.5f) * 0.30f)
+                    drawVao(coneVao, coneIndexCount, excursion = sliceExc, alpha = sliceAlpha, writeDepth = false)
                 }
                 GLES30.glDepthMask(true)
             } else {
-                // Standing still or shutter blur disabled: single crisp 100% opaque pass
-                drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
+                drawVao(coneVao, coneIndexCount, excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
             }
         } else {
-            // RAYOS X Mode: crisp opaque internal Copper Voice Coil + Spider first, translucent chassis on top
-            drawMovingConeAndCoil(excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
-            drawStaticChassis(alpha = 0.28f, writeDepth = false)
+            // RAYOS X Mode: Crisp glowing internal Voice Coil & Spider first, semi-transparent Cone, Fresnel Chassis on top!
+            GLES30.glUniform1f(uRollingAmpLoc, 0f)
+            drawVao(internalsVao, internalsIndexCount, excursion = currentExcursion, alpha = 1.0f, writeDepth = true)
+            drawVao(coneVao, coneIndexCount, excursion = currentExcursion, alpha = 0.42f, writeDepth = false)
+            drawVao(staticVao, staticIndexCount, excursion = 0f, alpha = 0.28f, writeDepth = false)
             GLES30.glDepthMask(true)
         }
     }
 
-    private fun drawStaticChassis(alpha: Float, writeDepth: Boolean) {
-        GLES30.glDepthMask(writeDepth)
-        GLES30.glUniform1f(uExcursionLoc, 0f)
-        GLES30.glUniform1f(uAlphaScaleLoc, alpha)
-        GLES30.glBindVertexArray(staticVao)
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, staticIndexCount, GLES30.GL_UNSIGNED_INT, 0)
-        GLES30.glBindVertexArray(0)
-    }
-
-    private fun drawMovingConeAndCoil(excursion: Float, alpha: Float, writeDepth: Boolean) {
+    private fun drawVao(vao: Int, indexCount: Int, excursion: Float, alpha: Float, writeDepth: Boolean) {
+        if (vao == 0 || indexCount <= 0) return
         GLES30.glDepthMask(writeDepth)
         GLES30.glUniform1f(uExcursionLoc, excursion)
         GLES30.glUniform1f(uAlphaScaleLoc, alpha)
-        GLES30.glBindVertexArray(movingVao)
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, movingIndexCount, GLES30.GL_UNSIGNED_INT, 0)
+        GLES30.glBindVertexArray(vao)
+        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0)
         GLES30.glBindVertexArray(0)
     }
 
     private fun rebuildGeometryIfNeeded(p: SubGLFrameParams) {
         val key = "${p.magnetStacks}_${p.isNeodymium}_${p.surroundThickness}"
-        if (key == builtModelKey && staticVao != 0 && movingVao != 0) return
+        if (key == builtModelKey && staticVao != 0 && coneVao != 0 && internalsVao != 0) return
         builtModelKey = key
 
         deleteVao(staticVao)
-        deleteVao(movingVao)
+        deleteVao(coneVao)
+        deleteVao(internalsVao)
 
         val staticBuilder = MeshBuilder()
-        val movingBuilder = MeshBuilder()
+        val coneBuilder = MeshBuilder()
+        val internalsBuilder = MeshBuilder()
 
         buildSubwoofer3DMesh(
             staticMesh = staticBuilder,
-            movingMesh = movingBuilder,
+            coneMesh = coneBuilder,
+            internalsMesh = internalsBuilder,
             magnetStacks = p.magnetStacks,
             isNeodymium = p.isNeodymium,
             surroundThickness = p.surroundThickness
@@ -283,9 +281,13 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         staticVao = stPair.first
         staticIndexCount = stPair.second
 
-        val mvPair = uploadMesh(movingBuilder)
-        movingVao = mvPair.first
-        movingIndexCount = mvPair.second
+        val cnPair = uploadMesh(coneBuilder)
+        coneVao = cnPair.first
+        coneIndexCount = cnPair.second
+
+        val inPair = uploadMesh(internalsBuilder)
+        internalsVao = inPair.first
+        internalsIndexCount = inPair.second
     }
 
     private fun deleteVao(vao: Int) {
@@ -431,6 +433,20 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             }
         }
 
+        fun addCylinderDisc(cx: Float, cy: Float, cz: Float, radius: Float, height: Float, segs: Int, matId: Float) {
+            val topCenter = addVertex(cx, cy + height, cz, 0f, 1f, 0f, 0f, matId, 0f)
+            val ringStart = verts.size / 9
+            for (s in 0..segs) {
+                val ang = (s.toDouble() / segs) * 2.0 * PI
+                val ca = cos(ang).toFloat()
+                val sa = sin(ang).toFloat()
+                addVertex(cx + radius * ca, cy + height, cz + radius * sa, 0f, 1f, 0f, 0f, matId, 1f)
+            }
+            for (s in 0 until segs) {
+                addTri(topCenter, ringStart + s, ringStart + s + 1)
+            }
+        }
+
         fun toFloatArray(): FloatArray = FloatArray(verts.size) { verts[it] }
         fun toIntArray(): IntArray = IntArray(indices.size) { indices[it] }
     }
@@ -439,7 +455,8 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
 
     private fun buildSubwoofer3DMesh(
         staticMesh: MeshBuilder,
-        movingMesh: MeshBuilder,
+        coneMesh: MeshBuilder,
+        internalsMesh: MeshBuilder,
         magnetStacks: Int,
         isNeodymium: Boolean,
         surroundThickness: Float
@@ -451,6 +468,9 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
         val magH = if (isNeodymium) 0.44f else (0.36f + magnetStacks * 0.09f)
         val magBotY = magTopY - magH
 
+        // ============================================================
+        // 1. STATIC CHASSIS (Magnet, Flux Plate, Pole Piece, Basket, Flange, Bolts, Terminals)
+        // ============================================================
         val magProfile = ArrayList<LathePt>()
         magProfile.add(LathePt(0.11f, magBotY, 0f, 0f))
         magProfile.add(LathePt(magR * 0.94f, magBotY, 0f, 0f))
@@ -544,16 +564,21 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             }
         }
 
+        // Subtle recessed dark mounting screw holes (circular instead of bright white squares!)
         for (b in 0 until 8) {
             val ang = (b * 45.0 + 22.5) * PI / 180.0
             val bx = (0.955f * cos(ang)).toFloat()
             val bz = (0.955f * sin(ang)).toFloat()
-            staticMesh.addBoxAt(bx, rimY + 0.056f, bz, 0.025f, 0.012f, 0.025f, matId = 3f)
+            staticMesh.addCylinderDisc(bx, rimY + 0.0565f, bz, radius = 0.022f, height = 0.002f, segs = 12, matId = 12f)
         }
 
-        staticMesh.addBoxAt(-0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 3f)
-        staticMesh.addBoxAt(0.88f, rimY - 0.26f, 0.04f, 0.048f, 0.072f, 0.045f, matId = 4f)
+        // Left Silver (-) and Right Red (+) Chrome Push Terminals
+        staticMesh.addBoxAt(-0.88f, rimY - 0.26f, 0.04f, 0.046f, 0.070f, 0.044f, matId = 3f)
+        staticMesh.addBoxAt(0.88f, rimY - 0.26f, 0.04f, 0.046f, 0.070f, 0.044f, matId = 4f)
 
+        // ============================================================
+        // 2. EXTERIOR CONE ASSEMBLY ONLY (Surround + Cone + Dust Cap + Emblem)
+        // ============================================================
         val surrSteps = 20
         val surrOuterR = 0.89f
         val surrInnerR = (0.89f - 0.17f * surroundThickness.coerceIn(0.85f, 1.35f))
@@ -566,11 +591,11 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             val smoothFlex = t * t * (3f - 2f * t)
             surrProfile.add(LathePt(r, y, flex = smoothFlex, t = t))
         }
-        movingMesh.addLathe(surrProfile, segs, matId = 5f, flipNormals = false)
+        coneMesh.addLathe(surrProfile, segs, matId = 5f, flipNormals = false)
 
         val coneSteps = 14
         val coneBottomR = 0.255f
-        val coneBottomY = rimY - 0.26f
+        val coneBottomY = rimY - 0.26f // 0.16
         val coneProfile = ArrayList<LathePt>()
         for (i in 0..coneSteps) {
             val t = i.toFloat() / coneSteps
@@ -579,12 +604,12 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             val y = (rimY + 0.02f) + (coneBottomY - (rimY + 0.02f)) * curve
             coneProfile.add(LathePt(r, y, flex = 1.0f, t = t))
         }
-        movingMesh.addLathe(coneProfile, segs, matId = 6f, flipNormals = false)
+        coneMesh.addLathe(coneProfile, segs, matId = 6f, flipNormals = false)
 
-        val capSteps = 12
+        val capSteps = 14
         val capEdgeR = 0.36f
-        val capBaseY = rimY - 0.17f
-        val capPeakY = rimY - 0.045f
+        val capBaseY = rimY - 0.17f   // 0.25
+        val capPeakY = rimY - 0.045f  // 0.375
         val capProfile = ArrayList<LathePt>()
         for (i in 0..capSteps) {
             val t = i.toFloat() / capSteps
@@ -593,34 +618,38 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             val y = capBaseY + (capPeakY - capBaseY) * sin(ang).toFloat()
             capProfile.add(LathePt(r, y, flex = 1.0f, t = t))
         }
-        movingMesh.addLathe(capProfile, segs, matId = 7f, flipNormals = false)
+        coneMesh.addLathe(capProfile, segs, matId = 7f, flipNormals = false)
 
         val emblemPts = listOf(
-            floatArrayOf(-0.18f, 0.06f, 0.0f, -0.05f),
-            floatArrayOf(0.0f, -0.05f, 0.18f, 0.06f),
-            floatArrayOf(-0.13f, -0.07f, 0.0f, 0.03f),
-            floatArrayOf(0.0f, 0.03f, 0.13f, -0.07f)
+            floatArrayOf(-0.17f, 0.055f, 0.0f, -0.045f),
+            floatArrayOf(0.0f, -0.045f, 0.17f, 0.055f),
+            floatArrayOf(-0.12f, -0.065f, 0.0f, 0.03f),
+            floatArrayOf(0.0f, 0.03f, 0.12f, -0.065f)
         )
         for (seg in emblemPts) {
             val x0 = seg[0]; val z0 = seg[1]
             val x1 = seg[2]; val z1 = seg[3]
             val dx = x1 - x0; val dz = z1 - z0
             val len = sqrt(dx * dx + dz * dz).coerceAtLeast(1e-4f)
-            val px = (-dz / len) * 0.019f
-            val pz = (dx / len) * 0.019f
+            val px = (-dz / len) * 0.017f
+            val pz = (dx / len) * 0.017f
             fun domeY(x: Float, z: Float): Float {
                 val r = sqrt(x * x + z * z)
                 val frac = (1f - (r / capEdgeR).coerceIn(0f, 1f))
-                return capBaseY + (capPeakY - capBaseY) * sqrt(frac.coerceAtLeast(0.01f)) + 0.015f
+                return capBaseY + (capPeakY - capBaseY) * sqrt(frac.coerceAtLeast(0.01f)) + 0.013f
             }
-            val i0 = movingMesh.addVertex(x0 - px, domeY(x0 - px, z0 - pz), z0 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
-            val i1 = movingMesh.addVertex(x0 + px, domeY(x0 + px, z0 + pz), z0 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
-            val i2 = movingMesh.addVertex(x1 + px, domeY(x1 + px, z1 + pz), z1 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
-            val i3 = movingMesh.addVertex(x1 - px, domeY(x1 - px, z1 - pz), z1 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
-            movingMesh.addQuad(i0, i1, i2, i3)
+            val i0 = coneMesh.addVertex(x0 - px, domeY(x0 - px, z0 - pz), z0 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i1 = coneMesh.addVertex(x0 + px, domeY(x0 + px, z0 + pz), z0 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i2 = coneMesh.addVertex(x1 + px, domeY(x1 + px, z1 + pz), z1 + pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            val i3 = coneMesh.addVertex(x1 - px, domeY(x1 - px, z1 - pz), z1 - pz, 0f, 1f, 0f, 1f, 8f, 0.5f)
+            coneMesh.addQuad(i0, i1, i2, i3)
         }
 
-        val spiderY = magTopY + 0.24f
+        // ============================================================
+        // 3. INTERNAL MOTOR PARTS ONLY (Golden Spider + Copper Voice Coil)
+        // Strictly separated so they NEVER paint over the cone/dust cap during motion blur!
+        // ============================================================
+        val spiderY = magTopY + 0.24f // -0.10
         val spiderProfile = ArrayList<LathePt>()
         val spiderSteps = 22
         for (i in 0..spiderSteps) {
@@ -630,19 +659,20 @@ class SubwooferGLRenderer : GLSurfaceView.Renderer {
             val y = spiderY + pleat
             spiderProfile.add(LathePt(r, y, flex = t, t = t))
         }
-        movingMesh.addLathe(spiderProfile, 60, matId = 9f, flipNormals = false)
+        internalsMesh.addLathe(spiderProfile, 60, matId = 9f, flipNormals = false)
 
-        val coilTopY = coneBottomY + 0.02f
+        // Coil top strictly below cone neck (coneBottomY - 0.04 = 0.12 vs capY_at_coilR = 0.34)
+        val coilTopY = coneBottomY - 0.04f
         val coilBotY = magTopY - 0.16f
         val coilR = 0.248f
         val coilProfile = listOf(
             LathePt(coilR, coilTopY, flex = 1.0f, t = 0.0f),
-            LathePt(coilR, coilTopY - 0.18f, flex = 1.0f, t = 0.35f),
-            LathePt(coilR + 0.012f, coilTopY - 0.19f, flex = 1.0f, t = 0.55f),
+            LathePt(coilR, coilTopY - 0.16f, flex = 1.0f, t = 0.35f),
+            LathePt(coilR + 0.012f, coilTopY - 0.17f, flex = 1.0f, t = 0.55f),
             LathePt(coilR + 0.012f, coilBotY, flex = 1.0f, t = 1.0f),
             LathePt(coilR - 0.008f, coilBotY, flex = 1.0f, t = 1.0f)
         )
-        movingMesh.addLathe(coilProfile, 56, matId = 10f, flipNormals = false)
+        internalsMesh.addLathe(coilProfile, 56, matId = 10f, flipNormals = false)
     }
 
     private fun createProgram(vsSource: String, fsSource: String): Int {
@@ -703,27 +733,20 @@ void main() {
     float radT = aMeta.z;
     vAngle = atan(pos.z, pos.x);
 
-    // 1. Pure rigid axial piston excursion (weighted smoothly across surround & spider)
-    //    Rim stays 100% smooth & perfectly circular - ZERO jagged/wavy edge distortion!
+    // 1. Pure rigid axial piston excursion (outer rim remains 100% smooth & circular)
     float dispY = uExcursion * flex;
 
-    // 2. TRUE CMOS CAMERA ROLLING SHUTTER WAVE ("موج واقعی دوربین"):
-    //    Project rest position to screen vertical coordinate (ndcY).
-    //    Scanlines at different vertical heights on screen capture slightly different
-    //    instants of the pure vertical sine wave -> smooth liquid wave across cone & cap!
+    // 2. Smooth CMOS Camera Rolling-Shutter Phase Lag across vertical scanlines
     if (flex > 0.001 && uRollingAmp > 0.0005 && matId > 4.5 && matId < 8.5) {
         vec4 restClip = uMvp * vec4(pos, 1.0);
         float ndcY = restClip.y / max(restClip.w, 0.001);
-        // Smooth scanline phase offset across screen height
         float scanOffset = (sin(uWavePhase + ndcY * uRollingSpan) - sin(uWavePhase)) * uRollingAmp;
-        // Fade gently near outer gasket (flex^1.25) so outer rim never warps!
         float smoothFlex = flex * sqrt(flex);
         dispY += scanOffset * smoothFlex;
 
-        // Subtle radial tension in rubber surround as it stretches up/down
         if (matId < 5.5) {
             float bell = sin(radT * 3.14159265);
-            float radialPull = 1.0 - abs(dispY) * 0.10 * bell;
+            float radialPull = 1.0 - abs(dispY) * 0.09 * bell;
             pos.x *= radialPull;
             pos.z *= radialPull;
         }
@@ -763,80 +786,99 @@ void main() {
     if (!gl_FrontFacing) N = -N;
     vec3 V = normalize(uCameraPos - vWorldPos);
 
-    vec3 L1 = normalize(vec3(1.8, 3.3, 2.5));
-    vec3 L2 = normalize(vec3(-2.4, 1.5, 1.6));
-    vec3 L3 = normalize(vec3(0.0, 2.8, -2.5));
+    // Neutral automotive studio 3-point lighting (no weird blue tint on black rubber!)
+    vec3 L1 = normalize(vec3(1.6, 3.6, 2.3));
+    vec3 L2 = normalize(vec3(-2.5, 1.8, 1.5));
+    vec3 L3 = normalize(vec3(0.0, 3.0, -2.8));
 
     float matId = vMeta.y;
     float radT = vMeta.z;
 
-    vec3 baseCol = vec3(0.14);
+    vec3 baseCol = vec3(0.12);
     float specPower = 32.0;
     float specStrength = 0.35;
-    float fresnelBoost = 0.25;
+    float fresnelBoost = 0.22;
     float alpha = uAlphaScale;
 
     if (matId < 0.5) {
-        baseCol = vec3(0.11, 0.12, 0.14);
+        // Dark matte ferrite magnet
+        baseCol = vec3(0.095, 0.10, 0.112);
         specPower = 24.0;
         specStrength = 0.28;
     } else if (matId < 1.5) {
-        baseCol = vec3(0.22, 0.24, 0.28);
-        specPower = 64.0;
+        // Die-cast gunmetal aluminum basket
+        baseCol = vec3(0.19, 0.205, 0.228);
+        specPower = 68.0;
         specStrength = 0.72;
-        fresnelBoost = 0.40;
+        fresnelBoost = 0.32;
     } else if (matId < 2.5) {
-        baseCol = vec3(0.10, 0.11, 0.13);
-        specPower = 20.0;
-        specStrength = 0.25;
+        // Outer rubber mounting gasket
+        baseCol = vec3(0.085, 0.09, 0.10);
+        specPower = 22.0;
+        specStrength = 0.26;
     } else if (matId < 3.5) {
-        baseCol = vec3(0.78, 0.82, 0.88);
+        // Chrome silver push terminal
+        baseCol = vec3(0.76, 0.79, 0.84);
         specPower = 96.0;
         specStrength = 1.0;
     } else if (matId < 4.5) {
-        baseCol = vec3(0.90, 0.16, 0.22);
+        // Red positive push terminal
+        baseCol = vec3(0.88, 0.16, 0.20);
         specPower = 64.0;
-        specStrength = 0.75;
+        specStrength = 0.72;
     } else if (matId < 5.5) {
-        // Rich deep satin rubber surround (stays bold & dark even under motion blur!)
-        baseCol = vec3(0.145, 0.155, 0.175);
-        if (radT > 0.85 && radT < 0.94) {
-            float stitch = step(0.45, fract(vAngle * 14.0));
-            baseCol = mix(baseCol, uAccentColor * 0.92, stitch * 0.72);
+        // Deep matte-black high-roll foam surround
+        baseCol = vec3(0.11, 0.115, 0.125);
+        if (radT > 0.855 && radT < 0.93) {
+            float stitch = step(0.48, fract(vAngle * 15.0));
+            baseCol = mix(baseCol, uAccentColor * 0.82, stitch * 0.45);
         }
-        specPower = 42.0;
-        specStrength = 0.52;
-        fresnelBoost = 0.36;
+        specPower = 38.0;
+        specStrength = 0.44;
+        fresnelBoost = 0.28;
     } else if (matId < 6.5) {
-        float weave = sin(vAngle * 36.0) * sin(radT * 28.0) * 0.018;
-        baseCol = vec3(0.155, 0.165, 0.19) + vec3(weave);
-        specPower = 30.0;
-        specStrength = 0.36;
-    } else if (matId < 7.5) {
-        baseCol = vec3(0.20, 0.215, 0.25);
-        specPower = 58.0;
-        specStrength = 0.64;
-        fresnelBoost = 0.34;
-    } else if (matId < 8.5) {
-        baseCol = vec3(0.76, 0.80, 0.86);
-        specPower = 84.0;
-        specStrength = 0.90;
-    } else if (matId < 9.5) {
-        float pleatShade = 0.74 + 0.26 * sin(radT * 22.0);
-        baseCol = uSpiderColor * pleatShade * 1.28;
-        specPower = 18.0;
+        // Pressed-paper / carbon cone dish (rich deep charcoal)
+        float weave = sin(vAngle * 42.0) * sin(radT * 32.0) * 0.012;
+        baseCol = vec3(0.115, 0.12, 0.132) + vec3(weave);
+        specPower = 26.0;
         specStrength = 0.30;
+        fresnelBoost = 0.18;
+    } else if (matId < 7.5) {
+        // Satin convex dust cap
+        baseCol = vec3(0.145, 0.152, 0.168);
+        specPower = 56.0;
+        specStrength = 0.56;
+        fresnelBoost = 0.24;
+    } else if (matId < 8.5) {
+        // Raised brushed metallic dust-cap emblem
+        baseCol = vec3(0.56, 0.58, 0.62);
+        specPower = 82.0;
+        specStrength = 0.75;
+    } else if (matId < 9.5) {
+        // Golden-copper corrugated spider (visible through cast basket windows!)
+        float pleatShade = 0.74 + 0.26 * sin(radT * 22.0);
+        baseCol = uSpiderColor * pleatShade * 1.25;
+        specPower = 18.0;
+        specStrength = 0.28;
     } else if (matId < 10.5) {
+        // Copper-wound voice coil
         float wire = 0.82 + 0.18 * sin(vWorldPos.y * 220.0);
         vec3 copper = vec3(0.88, 0.48, 0.16) * wire;
         vec3 hotGlow = vec3(1.0, 0.28, 0.06);
         baseCol = mix(copper, hotGlow, uCoilHeat * 0.75);
         specPower = 72.0;
         specStrength = 0.90;
-    } else {
-        baseCol = vec3(0.32, 0.36, 0.42);
+    } else if (matId < 11.5) {
+        // Center steel pole piece
+        baseCol = vec3(0.32, 0.35, 0.40);
         specPower = 48.0;
-        specStrength = 0.60;
+        specStrength = 0.58;
+    } else {
+        // Recessed dark mounting screw holes
+        baseCol = vec3(0.025, 0.028, 0.032);
+        specPower = 8.0;
+        specStrength = 0.05;
+        fresnelBoost = 0.02;
     }
 
     float ndl1 = max(dot(N, L1), 0.0);
@@ -846,14 +888,17 @@ void main() {
     vec3 H1 = normalize(L1 + V);
     vec3 H2 = normalize(L2 + V);
     float spec1 = pow(max(dot(N, H1), 0.0), specPower) * specStrength;
-    float spec2 = pow(max(dot(N, H2), 0.0), specPower * 0.7) * specStrength * 0.35;
+    float spec2 = pow(max(dot(N, H2), 0.0), specPower * 0.7) * specStrength * 0.30;
 
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
 
-    vec3 color = baseCol * (0.30 + ndl1 * 0.96 + ndl2 * 0.36 + ndl3 * 0.26)
-               + vec3(1.0, 0.98, 0.95) * spec1
-               + vec3(0.75, 0.85, 1.0) * spec2
-               + mix(vec3(0.45, 0.50, 0.60), uAccentColor, 0.35) * fresnel * fresnelBoost;
+    // Pure neutral studio rim light in REAL mode (stops Material You tinting black rubber blue!)
+    vec3 rimCol = vec3(0.42, 0.45, 0.50);
+
+    vec3 color = baseCol * (0.30 + ndl1 * 0.96 + ndl2 * 0.34 + ndl3 * 0.24)
+               + vec3(1.0, 0.98, 0.96) * spec1
+               + vec3(0.84, 0.88, 0.94) * spec2
+               + rimCol * fresnel * fresnelBoost;
 
     if (matId > 9.5 && matId < 10.5) {
         color += vec3(0.95, 0.32, 0.05) * (0.18 + uCoilHeat * 0.55 + uBassEnergy * 0.20);
@@ -861,15 +906,15 @@ void main() {
 
     if (uXrayMode > 0.5) {
         if (matId < 4.5 || matId > 10.5) {
-            vec3 xrayTint = mix(vec3(0.20, 0.75, 1.0), uAccentColor, 0.35);
+            vec3 xrayTint = mix(vec3(0.20, 0.75, 1.0), uAccentColor, 0.30);
             color = xrayTint * (0.35 + fresnel * 1.45);
-            alpha = uAlphaScale * (0.22 + fresnel * 0.78);
+            alpha = uAlphaScale * (0.20 + fresnel * 0.78);
         } else if (matId > 8.5 && matId < 10.5) {
-            color *= 1.35;
+            color *= 1.38;
             alpha = 1.0;
         } else {
             color = mix(color, uAccentColor, fresnel * 0.55);
-            alpha = 0.68 + fresnel * 0.30;
+            alpha = 0.38 + fresnel * 0.36;
         }
     }
 
